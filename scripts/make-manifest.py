@@ -5,7 +5,7 @@ import hashlib
 ROOT=Path(__file__).resolve().parents[1]
 MANIFEST=ROOT/'SOURCE-MANIFEST.sha256'
 EXCLUDED={'target','.git','linux-l2-a-logs','linux-l2-b-logs'}
-EXCLUDED_FILES={'aera-linux-l2-a.iso','aera-linux-l2-b.iso','OVMF_VARS_LINUX_L2_A.fd','OVMF_VARS_LINUX_L2_B.fd'}
+EXCLUDED_FILES={'aera-linux-l2-a.iso','aera-linux-l2-b.iso','OVMF_VARS_LINUX_L2_A.fd','OVMF_VARS_LINUX_L2_B.fd','replay-error.log'}
 files=[]
 for path in ROOT.rglob('*'):
     if not path.is_file() or path==MANIFEST:
