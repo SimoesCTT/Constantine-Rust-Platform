@@ -49,7 +49,7 @@ jobs:
       - name: CSV telemetry replay smoke test
         run: |
           cargo run -p constantine-runtime --release -- replay-csv "$RUNNER_TEMP/constantine-telemetry.csv" > "$RUNNER_TEMP/constantine-replay.log"
-          grep -q '^PASS: chronological CSV replay inspected' "$RUNNER_TEMP/constantine-replay.log"
+          grep -q '^PASS: chronological CSV replay validated' "$RUNNER_TEMP/constantine-replay.log"
 
       - name: Timestamp-paced telemetry CSV replay smoke test
         run: |
