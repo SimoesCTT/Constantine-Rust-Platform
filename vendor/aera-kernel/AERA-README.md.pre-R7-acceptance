@@ -1,0 +1,51 @@
+# AERA — Rust-native operating system
+
+AERA is a bare-metal x86-64 operating system developed in Rust (`no_std`). Its kernel owns process execution, memory, scheduling, IPC, capabilities, storage, graphics and hardware. The deployment objective is debranded Fedora userspace running directly on AERA, with AERA replacing the Linux kernel. QEMU is the primary repeatable development/test environment; physical PCs are the real deployment target.
+
+## Source layout
+
+- `kernel/` — AERA kernel.
+- `abi/` — existing AERA native ABI v4; preserve its syscall numbers and capability model.
+- `linux-abi/` — separate Linux x86-64 ABI contract scaffold; not yet a complete implementation.
+- `firmware/ferrifirm/` — AERA's Rust firmware project, built separately with its own linker script/toolchain.
+- `quantum/` — existing compute subsystem.
+- `doc/ARCHITECTURE-AND-INTEGRATION.md` — current architecture and truthful integration boundaries.
+- `doc/CONSOLIDATED-ROADMAP.md` — next implementation gates.
+- `doc/history/milestones/` — preserved milestone acceptance records, change records and runbooks.
+
+## Current boot status
+
+The supplied D37-C-R5 baseline boots AERA through UEFI → Limine. D37-C-R6 adds a dedicated guarded per-CPU NMI stack (TSS IST2) and an assembly-only NMI entry path. This D37-C-R7 source update adds a per-CPU assembly entry counter, a separate xAPIC NMI-delivery sender, and runtime acceptance that targets an online AP and the BSP. The AP test follows NMI entry with a maskable fixed IPI, so its acknowledgement demonstrates that execution resumed past IRETQ; both CPUs' IST2 pointers and canaries are checked. These are source-level changes only in this archive: Fedora 45 compilation and QEMU runtime acceptance remain pending and must be recorded from the host output. FerriFirm currently executes SEC → PEI → DXE validation/allocator checks and halts; it does not yet enter AERA. The Limine path must remain intact until a native FerriFirm handoff path passes the same acceptance suite.
+
+## Build and test
+
+On Fedora 45, use the pinned Rust toolchain and the existing scripts. The primary workspace commands are:
+
+```bash
+cargo fmt --all -- --check
+cargo test --workspace
+cargo build --release --target x86_64-unknown-none
+```
+
+Run the existing QEMU and verifier scripts from the project root as documented in `doc/history/milestones/` and `scripts/`. FerriFirm has a separate build root:
+
+```bash
+cd firmware/ferrifirm
+bash build_rom.sh
+python3 verify.py
+```
+
+A successful build is not QEMU acceptance; QEMU acceptance is not physical-PC certification. Record those separately.
+
+## Project invariants
+
+Preserve AERA's scheduler, process/address-space isolation, capability ownership, IPC lifecycle, and TheLevel/CopperList resource model. Linux compatibility is a distinct ABI personality and must not replace AERA's native ABI. Ring 4 (“The Husk”) is a software isolation domain, not a hardware privilege ring.
+
+
+## D37-C-R7 — Runtime NMI / IST2 acceptance (source status)
+
+- Added `CpuLocal::nmi_entry_count` at the end of the `repr(C)` record; its assembly offset is derived with `offset_of!` and checked for displacement range and 64-bit alignment. Existing common-ISR scratch/restore offsets are unchanged.
+- Split the early AP-transition NMI return stub from the full runtime NMI handler. Early tables remain GS-independent; the full handler performs only a locked GS-relative increment and `iretq`.
+- Added a dedicated xAPIC NMI ICR sender using delivery mode `100b`, physical destination addressing, and bounded ICR delivery polling. The fixed-IPI sender is unchanged.
+- Added AP and BSP runtime probes. The AP probe verifies the NMI count, then sends a D25 fixed wake IPI and waits for its acknowledgement to prove execution resumed after `iretq`. Both probes validate the selected CPU's IST2 pointer and canaries.
+- **Verification state:** source changes made in this archive; not compiled or run here because the execution environment does not have the Rust toolchain. Run `cargo fmt --all -- --check`, `cargo test --workspace`, `cargo build --release --target x86_64-unknown-none`, then rebuild the bootable image and run the QEMU acceptance test. Do not mark runtime NMI acceptance complete until the serial log contains `[SMP-NMI] PASS`.

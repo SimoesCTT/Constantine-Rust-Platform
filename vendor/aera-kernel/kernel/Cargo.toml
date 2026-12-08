@@ -1,0 +1,10 @@
+[package]
+name = "aera-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abi = { workspace = true }
+aera-linux-abi = { path = "../linux-abi" }
+hadris-iso = { version = "2.5.0", default-features = false, features = ["read", "sync"] }

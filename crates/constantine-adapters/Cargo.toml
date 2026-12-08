@@ -1,0 +1,10 @@
+[package]
+name = "constantine-adapters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+constantine-types = { path = "../constantine-types" }
+constantine-safety = { path = "../constantine-safety" }
+constantine-health = { path = "../constantine-health" }

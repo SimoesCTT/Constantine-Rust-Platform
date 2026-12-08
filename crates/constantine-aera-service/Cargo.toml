@@ -1,0 +1,12 @@
+[package]
+name = "constantine-aera-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+constantine-aera-bridge = { path = "../constantine-aera-bridge" }
+constantine-adapters = { path = "../constantine-adapters" }
+constantine-health = { path = "../constantine-health" }
+constantine-safety = { path = "../constantine-safety" }
+constantine-types = { path = "../constantine-types" }

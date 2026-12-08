@@ -1,0 +1,129 @@
+--- a/abi/src/lib.rs
++++ b/abi/src/lib.rs
+@@ -506,6 +506,27 @@
+         SyscallResult(result as i64)
+     }
+ 
++    /// Spawn a process from a static ELF64 image in the caller's readable
++    /// memory. Kernel bounds the image size and validates the full input range.
++    /// Returns the new PID or a negative Errno.
++    ///
++    /// # Safety
++    /// `image` must point to `image_len` readable bytes in the current Aera user
++    /// address space; the kernel independently validates the address range.
++    #[inline]
++    pub unsafe fn spawn_process(image: *const u8, image_len: usize) -> SyscallResult {
++        let result: u64;
++        core::arch::asm!(
++            "int 0x80",
++            inlateout("rax") Syscall::SpawnProcess as u64 => result,
++            in("rdi") image as u64,
++            in("rsi") image_len as u64,
++            lateout("rcx") _,
++            lateout("r11") _,
++        );
++        SyscallResult(result as i64)
++    }
++
+     /// Create a bidirectional IPC endpoint owned by the current process.
+     /// Returns the opaque capability handle or a negative Errno.
+     ///
+--- a/kernel/src/syscall.rs
++++ b/kernel/src/syscall.rs
+@@ -405,6 +405,7 @@
+ const SYS_CREATE_GPU_SURFACE: u64 = Syscall::CreateGpuSurface as u64;
+ const SYS_DESTROY_GPU_SURFACE: u64 = Syscall::DestroyGpuSurface as u64;
+ const SYS_SLEEP_TICKS: u64 = Syscall::SleepTicks as u64;
++const SYS_SPAWN_PROCESS: u64 = Syscall::SpawnProcess as u64;
+ const SYS_SEND_IPC: u64 = Syscall::SendIpc as u64;
+ const SYS_RECV_IPC: u64 = Syscall::RecvIpc as u64;
+ const SYS_RECV_IPC_WAIT: u64 = Syscall::RecvIpcWait as u64;
+@@ -592,6 +593,61 @@
+         IpcError::QueueFull => Errno::WouldBlock,
+         IpcError::TableFull => Errno::OutOfMemory,
+         IpcError::LockFailure | IpcError::WaitQueueFull => Errno::WouldBlock,
++    }
++}
++
++/// Load a bounded static ELF64 image from the caller's readable address space,
++/// create its process, and return the new PID. The loader and process manager
++/// provide rollback for image/address-space allocation failures.
++const MAX_SPAWN_ELF_BYTES: usize = 1024 * 1024;
++fn validate_spawn_image_length(image_length: u64) -> Result<usize, Errno> {
++    if image_length == 0 { return Err(Errno::InvalidArgument); }
++    if image_length > MAX_SPAWN_ELF_BYTES as u64 { return Err(Errno::TooBig); }
++    Ok(image_length as usize)
++}
++
++fn sys_spawn_process(image_address: u64, image_length: u64) -> SyscallResult {
++    let length = match validate_spawn_image_length(image_length) {
++        Ok(value) => value,
++        Err(errno) => return error(errno),
++    };
++    if !validate_user_read(image_address, length) {
++        return error(Errno::Fault);
++    }
++    if crate::process::current_pid().is_err() {
++        return error(Errno::NoSuchProcess);
++    }
++
++    // The syscall runs on behalf of one current process; AERA's user address
++    // range is validated before the loader reads any ELF bytes.
++    let image = unsafe { core::slice::from_raw_parts(image_address as *const u8, length) };
++    let loaded = match crate::elf::load(image) {
++        Ok(program) => program,
++        Err(_) => return error(Errno::InvalidArgument),
++    };
++    let entry = loaded.entry;
++    let stack_pointer = loaded.stack_pointer;
++    let mut space_slot = Some(loaded.space);
++    let creation = crate::process::with_process_manager(|manager| {
++        manager.create(
++            space_slot.take().expect("spawn ELF address-space ownership invariant"),
++            entry,
++            stack_pointer,
++        )
++    });
++
++    match creation {
++        Ok(Ok(pid)) => SyscallResult::success(pid as i64),
++        Ok(Err((mut failed_space, _))) => {
++            if failed_space.destroy().is_err() { return error(Errno::OutOfMemory); }
++            error(Errno::OutOfMemory)
++        }
++        Err(_) => {
++            if let Some(mut failed_space) = space_slot {
++                if failed_space.destroy().is_err() { return error(Errno::OutOfMemory); }
++            }
++            error(Errno::WouldBlock)
++        }
+     }
+ }
+ 
+@@ -1382,6 +1438,7 @@
+         SYS_SUBMIT_COPPER_CHAIN => sys_submit_copper_chain(args.arg0, args.arg1),
+         SYS_CREATE_GPU_SURFACE => sys_create_gpu_surface(args.arg0, args.arg1),
+         SYS_DESTROY_GPU_SURFACE => sys_destroy_gpu_surface(args.arg0),
++        SYS_SPAWN_PROCESS => sys_spawn_process(args.arg0, args.arg1),
+         SYS_SEND_IPC => sys_send_ipc(args.arg0, args.arg1, args.arg2, args.arg3),
+         SYS_CREATE_IPC_ENDPOINT => sys_create_ipc_endpoint(),
+         SYS_DELEGATE_IPC_ENDPOINT => sys_delegate_ipc_endpoint(args.arg0, args.arg1, args.arg2),
+@@ -1446,6 +1503,18 @@
+     use super::*;
+ 
+     #[test]
++    fn spawn_image_length_rejects_zero_and_oversize() {
++        assert_eq!(validate_spawn_image_length(0), Err(Errno::InvalidArgument));
++        assert_eq!(validate_spawn_image_length((MAX_SPAWN_ELF_BYTES as u64) + 1), Err(Errno::TooBig));
++    }
++
++    #[test]
++    fn spawn_image_length_accepts_one_byte_and_exact_limit() {
++        assert_eq!(validate_spawn_image_length(1), Ok(1));
++        assert_eq!(validate_spawn_image_length(MAX_SPAWN_ELF_BYTES as u64), Ok(MAX_SPAWN_ELF_BYTES));
++    }
++
++    #[test]
+     fn linux_syscall_frame_matches_saved_register_order() {
+         assert_eq!(core::mem::size_of::<LinuxSyscallFrame>(), 15 * 8);
+         assert_eq!(core::mem::offset_of!(LinuxSyscallFrame, r15), 0);

@@ -1,0 +1,12 @@
+CONSTANTINE PROJECT LICENSE NOTICE
+
+The original Rust source code authored for the Constantine workspace in this
+package is provided for the project owner's private use. All rights are
+reserved unless the project owner grants permission in writing. No license is
+granted here for redistribution, sublicensing, or commercial use.
+
+The archives and excerpts under legacy-source/, reference-scripts/, and
+reference-aera/ originate from separate projects and remain subject to their
+respective copyright notices and license terms. This notice does not supersede
+or relicense those materials. Consult docs/SOURCE_AND_LICENSE_REVIEW.md before
+redistribution or derivative use.

@@ -1,0 +1,9 @@
+[package]
+name = "constantine-aera-bootstrap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+constantine-aera-syscall = { path = "../constantine-aera-syscall" }

@@ -1,0 +1,76 @@
+name: Constantine Rust CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Source manifest integrity
+        run: python3 scripts/verify-manifest.py
+      - name: Authored test inventory
+        run: python3 scripts/test-inventory.py --check
+      - name: Legacy source package inventory
+        run: python3 scripts/inventory-legacy-modules.py --check
+      - name: Structural source check
+        run: python3 scripts/static-check.py
+      - name: Package integrity check
+        run: python3 scripts/package-check.py
+      - name: Shell script syntax
+        run: bash -n scripts/*.sh
+      - name: Independent numerical UGV smoke model
+        run: python3 scripts/numerical-smoke.py
+      - name: Independent numerical swarm formation smoke model
+        run: python3 scripts/swarm-numerical-smoke.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Formatting
+        run: cargo fmt --all
+      - name: Refresh source manifest after formatting
+        run: python3 scripts/make-manifest.py
+      - name: Verify formatted source manifest
+        run: python3 scripts/verify-manifest.py
+      - name: Unit tests
+        run: cargo test --workspace
+      - name: AERA fault-injection and recovery regression tests
+        run: ./scripts/run-fault-injection-tests.sh
+      - name: Release build
+        run: cargo build --workspace --release
+      - name: Deterministic runtime scenario repeatability suite
+        run: python3 scripts/golden-scenarios.py
+      - name: Timestamped telemetry CSV export smoke test
+        run: |
+          cargo run -p constantine-runtime --release -- demo-csv "$RUNNER_TEMP/constantine-telemetry.csv"
+          test -s "$RUNNER_TEMP/constantine-telemetry.csv"
+          grep -q '^state_timestamp_ns,command_timestamp_ns,state_valid' "$RUNNER_TEMP/constantine-telemetry.csv"
+      - name: CSV telemetry replay smoke test
+        run: |
+          cargo run -p constantine-runtime --release -- replay-csv "$RUNNER_TEMP/constantine-telemetry.csv" > "$RUNNER_TEMP/constantine-replay.log"
+          grep -q '^PASS: chronological CSV replay inspected' "$RUNNER_TEMP/constantine-replay.log"
+
+      - name: Timestamp-paced telemetry CSV replay smoke test
+        run: |
+          cargo run -p constantine-runtime --release -- replay-csv-paced "$RUNNER_TEMP/constantine-telemetry.csv" 1000 > "$RUNNER_TEMP/constantine-paced-replay.log"
+          grep -q '^PASS: paced chronological CSV replay completed' "$RUNNER_TEMP/constantine-paced-replay.log"
+
+      - name: Telemetry export/replay repeated-cycle stress test
+        run: ./scripts/telemetry-replay-stress.sh 25
+
+  aera-kernel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Install bare-metal target
+        run: rustup target add x86_64-unknown-none
+      - name: AERA workspace formatting
+        run: cargo fmt --manifest-path vendor/aera-kernel/Cargo.toml --all -- --check
+      - name: AERA workspace tests
+        run: cargo test --manifest-path vendor/aera-kernel/Cargo.toml --workspace
+      - name: AERA kernel release build
+        run: cargo build --manifest-path vendor/aera-kernel/Cargo.toml --release -p aera-kernel --target x86_64-unknown-none

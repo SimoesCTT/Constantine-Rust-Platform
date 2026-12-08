@@ -1,0 +1,7 @@
+Vendored AERA source snapshot
+
+Source tree: AERA-Linux-L2-B-D37CR7-BUILD-FIX5/AERA-NMI-TESTFIX
+Input archive: aera kernel.zip (user-supplied)
+Input archive SHA-256: 8bb1fc8990f06562e7a73f7b78e17892323cf51e539ab026f75df52d81897f8c
+Vendoring rule: retained workspace source, documentation, build scripts, baseline UEFI ISO input, and OVMF VARS input; omitted iso_root-r7 duplicate output tree and captured NMI logs.
+Firmware/FerriFirm sources were not copied or modified.

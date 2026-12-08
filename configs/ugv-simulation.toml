@@ -1,0 +1,29 @@
+# Embedded simulation profile parsed by constantine-runtime at startup.
+# Profile changes are compiled into the executable through include_str!.
+[profile]
+name = "constantine-ugv-simulation"
+vehicle_class = "differential_drive_ugv"
+clock = "simulated_monotonic"
+frame_world = "map"
+frame_body = "base_link"
+
+[safety]
+max_linear_velocity_m_s = 0.6
+max_angular_velocity_rad_s = 1.2
+max_linear_acceleration_m_s2 = 1.5
+max_angular_acceleration_rad_s2 = 3.0
+max_command_age_ns = 100000000
+max_state_age_ns = 200000000
+emergency_stop_latched_on_start = true
+manual_ack_required_to_clear = true
+
+[control]
+linear_gain = 0.7
+heading_gain = 1.8
+yaw_hold_gain = 0.4
+waypoint_tolerance_m = 0.15
+control_period_s = 0.05
+
+[navigation]
+planner = "astar_4_connected"
+unknown_cells = "occupied"

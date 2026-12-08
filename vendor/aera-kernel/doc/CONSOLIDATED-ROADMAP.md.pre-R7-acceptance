@@ -1,0 +1,20 @@
+# Consolidated roadmap
+
+| Track | Current state | Next gate |
+|---|---|---|
+| D37 kernel | D37-C-R6 guarded NMI IST2 isolation plus D37-C-R7 source implementation of GS-relative per-CPU NMI entry counting, xAPIC NMI injection, and AP/BSP runtime probes; host verification pending | Run Fedora 45 formatting, workspace tests and release build; rebuild the boot image and require the `[SMP-NMI] PASS` QEMU marker |
+| FerriFirm | SEC/PEI/DXE source integrated under `firmware/ferrifirm`; current DXE halts | Versioned boot handoff + AERA native entry |
+| Native boot | Limine is still the active AERA boot contract | Keep Limine path while implementing and testing FerriFirm handoff |
+| Linux ABI | Separate `linux-abi` contract crate added; AERA native ABI untouched | Kernel syscall entry and first static Linux-ABI ELF smoke test |
+| Fedora userspace | Not yet running on AERA | Build compatibility incrementally from static ELF to glibc/Bash/coreutils, then RPM/DNF and services |
+| Physical PC | Not established by supplied QEMU evidence | UEFI/platform discovery and staged real-hardware matrix |
+
+## Immediate sequence
+
+1. Verify the D37-C-R7 NMI entry counter, APIC NMI sender and runtime probes with formatting, workspace tests and a release build on Fedora 45.
+2. Rebuild the boot image from that exact kernel and re-run the established serial/debugcon regression suite.
+3. Require the `[SMP-NMI] PASS` marker proving AP/BSP vector-2 entry, AP IRETQ resumption, and IST2 guard integrity.
+4. Design and implement a versioned FerriFirm boot-information ABI shared by firmware and kernel.
+5. Add a second AERA entry path that consumes the new handoff; do not remove Limine yet.
+6. Implement Linux syscall entry and the first static Linux x86-64 userspace acceptance program.
+7. Expand to ELF interpreter/glibc and Fedora base userspace.

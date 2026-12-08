@@ -1,0 +1,4 @@
+# SHA-256 hashes for curated AERA reference files included in this package.
+1e0d6920a88b00866f878243fddffea905295b33f7dac2d7f88c2fd00f56fefc  reference-aera/kernel-ipc.rs
+ac0ad69308d08402d59037e7ca8eed9af53922aa882ea6b057a63ee0a2a8a263  reference-aera/kernel-capability.rs
+e7171146fe6551fe68a15ecfefdea6dc7b43a38270a54772300881253173b91b  reference-aera/AERA-README.md

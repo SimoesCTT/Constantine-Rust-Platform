@@ -1,0 +1,10 @@
+[package]
+name = "constantine-simulation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+constantine-types = { path = "../constantine-types" }
+constantine-control = { path = "../constantine-control" }
+libm = "0.2"

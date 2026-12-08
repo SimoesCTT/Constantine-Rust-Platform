@@ -1,0 +1,6 @@
+8bb1fc8990f06562e7a73f7b78e17892323cf51e539ab026f75df52d81897f8c  aera kernel.zip
+ff901b8be472a73a104dcaf53a11a079c6e418b3bc860759c156b9ecd7f0dacd  Modules.zip
+46d1adb6d96a6adfbd7fa6f0344ce7fa0514a6650b1ff2b33a3fb22c77c5f169  Scripts.zip
+fea1e6a6c2be7b691c30e7457ed012451412300527606b67f7c9ec31312beb87  Constantine-Rust-Bootstrap-0.1.0.zip
+
+These hashes identify the input archives used while assembling this release. The complete AERA zip is referenced by checksum but not bundled; selected IPC source excerpts and its AERA-README are included under reference-aera/.

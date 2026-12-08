@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+exclude = ["vendor/aera-kernel"]
+members = [
+    "crates/constantine-types",
+    "crates/constantine-safety",
+    "crates/constantine-runtime",
+    "crates/constantine-navigation",
+    "crates/constantine-control",
+    "crates/constantine-swarm",
+    "crates/constantine-protocol",
+    "crates/constantine-simulation",
+    "crates/constantine-estimation",
+    "crates/constantine-adapters",
+    "crates/constantine-aera-bridge",
+    "crates/constantine-aera-syscall",
+    "crates/constantine-aera-service",
+    "crates/constantine-aera-bootstrap",
+    "crates/constantine-telemetry",
+    "crates/constantine-trajectory",
+    "crates/constantine-health",
+    "crates/constantine-swarm-simulation",
+    "crates/constantine-spatial",
+    "crates/constantine-autonomy",
+]
+default-members = [
+    "crates/constantine-types",
+    "crates/constantine-safety",
+    "crates/constantine-runtime",
+    "crates/constantine-navigation",
+    "crates/constantine-control",
+    "crates/constantine-swarm",
+    "crates/constantine-protocol",
+    "crates/constantine-simulation",
+    "crates/constantine-estimation",
+    "crates/constantine-adapters",
+    "crates/constantine-aera-bridge",
+    "crates/constantine-aera-syscall",
+    "crates/constantine-aera-service",
+    "crates/constantine-aera-bootstrap",
+    "crates/constantine-telemetry",
+    "crates/constantine-trajectory",
+    "crates/constantine-health",
+    "crates/constantine-swarm-simulation",
+    "crates/constantine-spatial",
+    "crates/constantine-autonomy",
+]
+
+[workspace.package]
+version = "0.9.0"
+edition = "2024"
+license = "UNLICENSED"
+authors = ["Constantine Project"]

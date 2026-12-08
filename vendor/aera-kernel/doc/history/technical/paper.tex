@@ -1,0 +1,51 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{\textbf{Aera OS: A Pure-Rust, Zero-FFI Microkernel Architecture}}
+\author{Americo Simoes}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Aera is a 64-bit operating system written entirely in Rust. It is designed around a zero-FFI (Foreign Function Interface) philosophy, ensuring memory safety and compile-time guarantees across the kernel, ABI, and userland. The system utilizes the Limine boot protocol, a custom preemptive scheduler, and a capability-based IPC mechanism. This document outlines the current boot process, memory management strategy, and core subsystems.
+\end{abstract}
+
+\section{Introduction}
+The Aera project aims to build a modern, safe operating system without relying on legacy C libraries or unsafe FFI boundaries. By leveraging Rust's ownership model and \texttt{no\_std} capabilities, the kernel maintains strict isolation between hardware abstractions and system logic.
+
+\section{Boot Sequence}
+The system currently boots via the Limine bootloader (UEFI protocol).
+\begin{enumerate}
+    \item Limine loads the static \texttt{ET\_EXEC} kernel ELF into memory.
+    \item Control is passed to \texttt{kmain\_trampoline}, which sets up a 64KB boot stack.
+    \item \texttt{kmain} initializes the serial port (COM1) and prints the boot banner.
+\end{enumerate}
+
+\section{Memory Management}
+The kernel assumes an identity-mapped physical memory space for the early boot phase. The \texttt{vm.rs} module provides a bump-allocator for physical frames and implements a 4-level page table walk for Copy-on-Write (CoW) process isolation.
+
+\section{Scheduling}
+The scheduler (\texttt{scheduler.rs}) implements a Continuous Temporal Tracking (CTT) algorithm. It maintains a 32-layer temporal index, applying fixed-point exponential decay to process energy bounds to determine preemption.
+
+\section{Subsystems}
+\begin{itemize}
+    \item \textbf{TheLevel}: A type-enforced CPU/GPU buffer handoff mechanism (\texttt{ChipBuffer}).
+    \item \textbf{CopperList}: A zero-allocation command queue for hardware blitting.
+    \item \textbf{PhaseForge}: Telemetry and phase-locking value (PLV) analysis.
+    \item \textbf{Reach}: A zero-copy IPC buffer routing system.
+\end{itemize}
+
+\section{Future Work}
+The immediate next steps involve implementing the Global Descriptor Table (GDT), Interrupt Descriptor Table (IDT), and the Programmable Interval Timer (PIT) to enable preemptive multitasking. Following this, the sound-chip emulation engine will be integrated.
+
+\end{document}

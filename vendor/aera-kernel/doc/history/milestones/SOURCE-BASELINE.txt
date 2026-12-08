@@ -1,0 +1,7 @@
+D35-R5 source baseline
+
+Input archive: AERA-D35-R4(1).zip
+Input SHA-256: 388173e32ec4e7679c279f6a941a5169a6ff17c1fa408d7dcfa901bedb45c12e
+Input ZIP integrity: passed
+
+The archive was edited into this D35-R5 source package. See D35-R5-CHANGE-RECORD.md.

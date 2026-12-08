@@ -1,0 +1,1982 @@
+#![no_std]
+//! Bounded 3D perception, mapping, localization and collision-aware planning.
+//!
+//! All storage is caller-bounded through const capacities. The scan matcher
+//! is translation-only (orientation comes from an external estimator); this
+//! crate is a deterministic robotics foundation, not a qualified SLAM stack.
+
+use constantine_types::{LidarPoint, Pose3, Quaternion, TimestampNs, Vec3};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpatialError {
+    InvalidConfiguration,
+    InvalidPoint,
+    CapacityExceeded,
+    NonMonotonicTimestamp,
+    InsufficientPoints,
+    InvalidCoordinate,
+    NoPath,
+    InvalidMap,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VoxelKey {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointCloud<const N: usize> {
+    timestamp: TimestampNs,
+    points: [LidarPoint; N],
+    len: usize,
+}
+
+impl<const N: usize> PointCloud<N> {
+    pub const fn new(timestamp: TimestampNs) -> Self {
+        Self {
+            timestamp,
+            points: [LidarPoint {
+                position_m: Vec3::ZERO,
+                intensity: 0.0,
+            }; N],
+            len: 0,
+        }
+    }
+
+    pub const fn timestamp(&self) -> TimestampNs {
+        self.timestamp
+    }
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    pub fn points(&self) -> &[LidarPoint] {
+        &self.points[..self.len]
+    }
+
+    pub fn push(&mut self, point: LidarPoint) -> Result<(), SpatialError> {
+        if !point.is_finite() {
+            return Err(SpatialError::InvalidPoint);
+        }
+        if self.len == N {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        self.points[self.len] = point;
+        self.len += 1;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilterConfig {
+    pub min_range_m: f32,
+    pub max_range_m: f32,
+    pub min_intensity: f32,
+    pub voxel_size_m: f32,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            min_range_m: 0.15,
+            max_range_m: 80.0,
+            min_intensity: 0.0,
+            voxel_size_m: 0.10,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FilterStats {
+    pub input_points: usize,
+    pub rejected_nonfinite: usize,
+    pub rejected_range: usize,
+    pub rejected_intensity: usize,
+    pub output_points: usize,
+    pub merged_points: usize,
+}
+
+fn voxel_key(p: Vec3, size: f32) -> VoxelKey {
+    VoxelKey {
+        x: libm::floorf(p.x / size) as i32,
+        y: libm::floorf(p.y / size) as i32,
+        z: libm::floorf(p.z / size) as i32,
+    }
+}
+
+/// Range/intensity filtering and deterministic voxel-centroid downsampling.
+/// Duplicate voxels are merged without heap allocation.
+pub fn preprocess<const IN: usize, const OUT: usize>(
+    input: &PointCloud<IN>,
+    config: FilterConfig,
+) -> Result<(PointCloud<OUT>, FilterStats), SpatialError> {
+    if !config.min_range_m.is_finite()
+        || !config.max_range_m.is_finite()
+        || !config.min_intensity.is_finite()
+        || !config.voxel_size_m.is_finite()
+        || config.min_range_m < 0.0
+        || config.max_range_m <= config.min_range_m
+        || config.voxel_size_m <= 0.0
+    {
+        return Err(SpatialError::InvalidConfiguration);
+    }
+
+    let mut output = PointCloud::<OUT>::new(input.timestamp());
+    let mut counts = [0_u32; OUT];
+    let mut stats = FilterStats {
+        input_points: input.len(),
+        ..FilterStats::default()
+    };
+
+    for point in input.points() {
+        if !point.is_finite() {
+            stats.rejected_nonfinite += 1;
+            continue;
+        }
+        let p = point.position_m;
+        let range = libm::sqrtf(p.x * p.x + p.y * p.y + p.z * p.z);
+        if !range.is_finite() || range < config.min_range_m || range > config.max_range_m {
+            stats.rejected_range += 1;
+            continue;
+        }
+        if point.intensity < config.min_intensity {
+            stats.rejected_intensity += 1;
+            continue;
+        }
+        let key = voxel_key(p, config.voxel_size_m);
+        let mut found = None;
+        for i in 0..output.len {
+            if voxel_key(output.points[i].position_m, config.voxel_size_m) == key {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = found {
+            let n = counts[i] as f32;
+            let next = n + 1.0;
+            let old = output.points[i];
+            output.points[i] = LidarPoint {
+                position_m: Vec3::new(
+                    old.position_m.x + (p.x - old.position_m.x) / next,
+                    old.position_m.y + (p.y - old.position_m.y) / next,
+                    old.position_m.z + (p.z - old.position_m.z) / next,
+                ),
+                intensity: old.intensity + (point.intensity - old.intensity) / next,
+            };
+            counts[i] += 1;
+            stats.merged_points += 1;
+        } else {
+            if output.len == OUT {
+                return Err(SpatialError::CapacityExceeded);
+            }
+            output.push(*point)?;
+            counts[output.len - 1] = 1;
+        }
+    }
+    stats.output_points = output.len();
+    Ok((output, stats))
+}
+
+/// Fixed-capacity x-sorted index. Queries prune points outside the requested
+/// x interval and then perform exact Euclidean distance checks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoundedSpatialIndex<const N: usize> {
+    points: [LidarPoint; N],
+    order: [usize; N],
+    len: usize,
+}
+
+impl<const N: usize> BoundedSpatialIndex<N> {
+    pub const fn new() -> Self {
+        Self {
+            points: [LidarPoint {
+                position_m: Vec3::ZERO,
+                intensity: 0.0,
+            }; N],
+            order: [0; N],
+            len: 0,
+        }
+    }
+
+    pub fn build<const C: usize>(cloud: &PointCloud<C>) -> Result<Self, SpatialError> {
+        if cloud.len() > N {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        let mut index = Self::new();
+        for (i, point) in cloud.points().iter().enumerate() {
+            index.points[i] = *point;
+            index.order[i] = i;
+            let mut j = i;
+            while j > 0 && index.points[index.order[j - 1]].position_m.x > point.position_m.x {
+                index.order[j] = index.order[j - 1];
+                j -= 1;
+            }
+            index.order[j] = i;
+        }
+        index.len = cloud.len();
+        Ok(index)
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn nearest(&self, query: Vec3, max_distance_m: f32) -> Option<(usize, f32)> {
+        if !query.is_finite() || !max_distance_m.is_finite() || max_distance_m < 0.0 {
+            return None;
+        }
+        let max2 = max_distance_m * max_distance_m;
+        if !max2.is_finite() {
+            return None;
+        }
+        let mut best: Option<(usize, f32)> = None;
+        for slot in 0..self.len {
+            let i = self.order[slot];
+            let p = self.points[i].position_m;
+            if p.x < query.x - max_distance_m {
+                continue;
+            }
+            if p.x > query.x + max_distance_m {
+                break;
+            }
+            let dx = p.x - query.x;
+            let dy = p.y - query.y;
+            let dz = p.z - query.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 <= max2 && best.map(|b| d2 < b.1).unwrap_or(true) {
+                best = Some((i, d2));
+            }
+        }
+        best
+    }
+
+    pub fn within_radius(
+        &self,
+        query: Vec3,
+        radius_m: f32,
+        out: &mut [usize],
+    ) -> Result<usize, SpatialError> {
+        if !query.is_finite() || !radius_m.is_finite() || radius_m < 0.0 {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        let r2 = radius_m * radius_m;
+        if !r2.is_finite() {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        let mut count = 0;
+        for slot in 0..self.len {
+            let i = self.order[slot];
+            let p = self.points[i].position_m;
+            if p.x < query.x - radius_m {
+                continue;
+            }
+            if p.x > query.x + radius_m {
+                break;
+            }
+            let dx = p.x - query.x;
+            let dy = p.y - query.y;
+            let dz = p.z - query.z;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 <= r2 {
+                if count == out.len() {
+                    return Err(SpatialError::CapacityExceeded);
+                }
+                out[count] = i;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+}
+
+impl<const N: usize> Default for BoundedSpatialIndex<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct VoxelCoord {
+    pub x: usize,
+    pub y: usize,
+    pub z: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CellState {
+    Unknown,
+    Free,
+    Occupied,
+}
+
+/// Bounded 3D occupancy volume. Unknown cells are treated as blocked by the
+/// planner; callers must explicitly observe free space before traversing it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoxelMap<const N: usize> {
+    origin_m: Vec3,
+    resolution_m: f32,
+    dims: [usize; 3],
+    cells: [i8; N],
+}
+
+impl<const N: usize> VoxelMap<N> {
+    pub fn new(origin_m: Vec3, resolution_m: f32, dims: [usize; 3]) -> Result<Self, SpatialError> {
+        let cells = dims[0]
+            .checked_mul(dims[1])
+            .and_then(|v| v.checked_mul(dims[2]));
+        if !origin_m.is_finite()
+            || !resolution_m.is_finite()
+            || resolution_m <= 0.0
+            || dims.iter().any(|d| *d == 0)
+            || cells.map(|v| v > N).unwrap_or(true)
+        {
+            return Err(SpatialError::InvalidMap);
+        }
+        Ok(Self {
+            origin_m,
+            resolution_m,
+            dims,
+            cells: [-1; N],
+        })
+    }
+
+    pub const fn dims(&self) -> [usize; 3] {
+        self.dims
+    }
+    pub const fn resolution_m(&self) -> f32 {
+        self.resolution_m
+    }
+
+    fn flat_index(&self, c: VoxelCoord) -> Option<usize> {
+        if c.x >= self.dims[0] || c.y >= self.dims[1] || c.z >= self.dims[2] {
+            return None;
+        }
+        Some((c.z * self.dims[1] + c.y) * self.dims[0] + c.x)
+    }
+
+    pub fn world_to_cell(&self, p: Vec3) -> Option<VoxelCoord> {
+        if !p.is_finite() {
+            return None;
+        }
+        let x = libm::floorf((p.x - self.origin_m.x) / self.resolution_m);
+        let y = libm::floorf((p.y - self.origin_m.y) / self.resolution_m);
+        let z = libm::floorf((p.z - self.origin_m.z) / self.resolution_m);
+        if x < 0.0
+            || y < 0.0
+            || z < 0.0
+            || x >= self.dims[0] as f32
+            || y >= self.dims[1] as f32
+            || z >= self.dims[2] as f32
+        {
+            return None;
+        }
+        Some(VoxelCoord {
+            x: x as usize,
+            y: y as usize,
+            z: z as usize,
+        })
+    }
+
+    pub fn cell_center(&self, c: VoxelCoord) -> Option<Vec3> {
+        self.flat_index(c)?;
+        Some(Vec3::new(
+            self.origin_m.x + (c.x as f32 + 0.5) * self.resolution_m,
+            self.origin_m.y + (c.y as f32 + 0.5) * self.resolution_m,
+            self.origin_m.z + (c.z as f32 + 0.5) * self.resolution_m,
+        ))
+    }
+
+    pub fn set(&mut self, c: VoxelCoord, state: CellState) -> Result<(), SpatialError> {
+        let i = self.flat_index(c).ok_or(SpatialError::InvalidCoordinate)?;
+        self.cells[i] = match state {
+            CellState::Unknown => -1,
+            CellState::Free => 0,
+            CellState::Occupied => 1,
+        };
+        Ok(())
+    }
+
+    pub fn state(&self, c: VoxelCoord) -> Option<CellState> {
+        let i = self.flat_index(c)?;
+        Some(match self.cells[i] {
+            -1 => CellState::Unknown,
+            0 => CellState::Free,
+            _ => CellState::Occupied,
+        })
+    }
+
+    pub fn is_traversable(&self, c: VoxelCoord, inflation_cells: usize) -> bool {
+        if self.state(c) != Some(CellState::Free) {
+            return false;
+        }
+        if inflation_cells > self.dims[0].max(self.dims[1]).max(self.dims[2]) {
+            return false;
+        }
+        let r = inflation_cells as isize;
+        for dz in -r..=r {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let x = c.x as isize + dx;
+                    let y = c.y as isize + dy;
+                    let z = c.z as isize + dz;
+                    if x < 0 || y < 0 || z < 0 {
+                        continue;
+                    }
+                    let n = VoxelCoord {
+                        x: x as usize,
+                        y: y as usize,
+                        z: z as usize,
+                    };
+                    if let Some(s) = self.state(n) {
+                        if s != CellState::Free {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Integrate one ray: intermediate cells become free and the endpoint occupied.
+    pub fn integrate_ray(&mut self, origin: Vec3, endpoint: Vec3) -> Result<(), SpatialError> {
+        if !origin.is_finite() || !endpoint.is_finite() {
+            return Err(SpatialError::InvalidPoint);
+        }
+        let Some(end) = self.world_to_cell(endpoint) else {
+            return Err(SpatialError::InvalidCoordinate);
+        };
+        let start = self.world_to_cell(origin);
+        let steps_f = libm::sqrtf(
+            (endpoint.x - origin.x) * (endpoint.x - origin.x)
+                + (endpoint.y - origin.y) * (endpoint.y - origin.y)
+                + (endpoint.z - origin.z) * (endpoint.z - origin.z),
+        ) / self.resolution_m
+            * 2.0;
+        if !steps_f.is_finite() {
+            return Err(SpatialError::InvalidPoint);
+        }
+        let steps = (steps_f as usize).max(1).min(100_000);
+        for i in 0..steps {
+            let t = i as f32 / steps as f32;
+            let p = Vec3::new(
+                origin.x + (endpoint.x - origin.x) * t,
+                origin.y + (endpoint.y - origin.y) * t,
+                origin.z + (endpoint.z - origin.z) * t,
+            );
+            if let Some(c) = self.world_to_cell(p) {
+                if c != end {
+                    let _ = self.set(c, CellState::Free);
+                }
+            }
+        }
+        self.set(end, CellState::Occupied)?;
+        if start.is_none() { /* rays may originate outside the local map */ }
+        Ok(())
+    }
+
+    /// Mark current and short-horizon predicted dynamic-obstacle volumes as occupied.
+    /// The swept samples are conservative local planning obstacles, not a
+    /// probabilistic prediction model.
+    pub fn mark_dynamic_obstacles(
+        &mut self,
+        tracks: &[ObstacleTrack],
+        prediction_horizon_s: f32,
+    ) -> Result<usize, SpatialError> {
+        if !prediction_horizon_s.is_finite() || prediction_horizon_s < 0.0 {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        let mut marked = 0;
+        for track in tracks {
+            if !track.active {
+                continue;
+            }
+            if !track.position_m.is_finite()
+                || !track.velocity_m_s.is_finite()
+                || !track.radius_m.is_finite()
+                || track.radius_m <= 0.0
+            {
+                return Err(SpatialError::InvalidPoint);
+            }
+            let speed = libm::sqrtf(
+                track.velocity_m_s.x * track.velocity_m_s.x
+                    + track.velocity_m_s.y * track.velocity_m_s.y
+                    + track.velocity_m_s.z * track.velocity_m_s.z,
+            );
+            if !speed.is_finite() {
+                return Err(SpatialError::InvalidPoint);
+            }
+            let radius = track.radius_m + speed * prediction_horizon_s / 4.0;
+            let expanded_radius = radius + self.resolution_m * 0.866_025_4;
+            if !radius.is_finite() || !expanded_radius.is_finite() {
+                return Err(SpatialError::InvalidPoint);
+            }
+            let expanded_radius_sq = expanded_radius * expanded_radius;
+            if !expanded_radius_sq.is_finite() {
+                return Err(SpatialError::InvalidPoint);
+            }
+            let radius_cells = (libm::ceilf(radius / self.resolution_m) as usize)
+                .min(self.dims[0].max(self.dims[1]).max(self.dims[2]));
+            for sample in 0..=4 {
+                let t = prediction_horizon_s * sample as f32 / 4.0;
+                let center = Vec3::new(
+                    track.position_m.x + track.velocity_m_s.x * t,
+                    track.position_m.y + track.velocity_m_s.y * t,
+                    track.position_m.z + track.velocity_m_s.z * t,
+                );
+                let Some(c) = self.world_to_cell(center) else {
+                    continue;
+                };
+                let r = radius_cells as isize;
+                for dz in -r..=r {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            let Some(x) = c.x.checked_add_signed(dx) else {
+                                continue;
+                            };
+                            let Some(y) = c.y.checked_add_signed(dy) else {
+                                continue;
+                            };
+                            let Some(z) = c.z.checked_add_signed(dz) else {
+                                continue;
+                            };
+                            let candidate = VoxelCoord { x, y, z };
+                            let Some(cell_center) = self.cell_center(candidate) else {
+                                continue;
+                            };
+                            let ox = cell_center.x - center.x;
+                            let oy = cell_center.y - center.y;
+                            let oz = cell_center.z - center.z;
+                            if ox * ox + oy * oy + oz * oz <= expanded_radius_sq {
+                                self.set(candidate, CellState::Occupied)?;
+                                marked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(marked)
+    }
+
+    pub fn integrate_cloud<const C: usize>(
+        &mut self,
+        sensor_origin_world: Vec3,
+        cloud: &PointCloud<C>,
+        pose: PoseTransform,
+    ) -> Result<usize, SpatialError> {
+        let q = pose.orientation;
+        let qn = q.norm_squared();
+        if !sensor_origin_world.is_finite()
+            || !pose.translation_m.is_finite()
+            || !q.is_finite()
+            || !qn.is_finite()
+            || (qn - 1.0).abs() > 1.0e-3
+        {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        let mut integrated = 0;
+        for point in cloud.points() {
+            let world = pose.transform(point.position_m);
+            if self.world_to_cell(world).is_some() {
+                self.integrate_ray(sensor_origin_world, world)?;
+                integrated += 1;
+            }
+        }
+        Ok(integrated)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseTransform {
+    pub translation_m: Vec3,
+    pub orientation: Quaternion,
+}
+
+impl PoseTransform {
+    pub fn transform(&self, p: Vec3) -> Vec3 {
+        let q = self.orientation;
+        let tx = 2.0 * (q.y * p.z - q.z * p.y);
+        let ty = 2.0 * (q.z * p.x - q.x * p.z);
+        let tz = 2.0 * (q.x * p.y - q.y * p.x);
+        Vec3::new(
+            p.x + q.w * tx + (q.y * tz - q.z * ty) + self.translation_m.x,
+            p.y + q.w * ty + (q.z * tx - q.x * tz) + self.translation_m.y,
+            p.z + q.w * tz + (q.x * ty - q.y * tx) + self.translation_m.z,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ObstacleTrack {
+    pub position_m: Vec3,
+    pub velocity_m_s: Vec3,
+    pub radius_m: f32,
+    pub last_seen: TimestampNs,
+    pub hits: u32,
+    pub active: bool,
+}
+
+/// Nearest-neighbour obstacle tracker with bounded tracks and stale expiry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicObstacleTracker<const M: usize> {
+    tracks: [ObstacleTrack; M],
+    association_distance_m: f32,
+    stale_after_ns: u64,
+    max_speed_m_s: f32,
+    last_update_ns: Option<TimestampNs>,
+}
+
+impl<const M: usize> DynamicObstacleTracker<M> {
+    pub fn new(
+        association_distance_m: f32,
+        stale_after_ns: u64,
+        max_speed_m_s: f32,
+    ) -> Result<Self, SpatialError> {
+        if !association_distance_m.is_finite()
+            || association_distance_m <= 0.0
+            || stale_after_ns == 0
+            || !max_speed_m_s.is_finite()
+            || max_speed_m_s <= 0.0
+        {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        Ok(Self {
+            tracks: [ObstacleTrack::default(); M],
+            association_distance_m,
+            stale_after_ns,
+            max_speed_m_s,
+            last_update_ns: None,
+        })
+    }
+
+    pub fn tracks(&self) -> &[ObstacleTrack] {
+        &self.tracks
+    }
+
+    pub fn update(
+        &mut self,
+        timestamp: TimestampNs,
+        detections: &[Vec3],
+        radius_m: f32,
+    ) -> Result<usize, SpatialError> {
+        if !radius_m.is_finite() || radius_m <= 0.0 || detections.iter().any(|p| !p.is_finite()) {
+            return Err(SpatialError::InvalidPoint);
+        }
+        if let Some(last) = self.last_update_ns {
+            if timestamp.0 <= last.0 {
+                return Err(SpatialError::NonMonotonicTimestamp);
+            }
+        }
+        for t in &mut self.tracks {
+            if t.active
+                && (timestamp.0 <= t.last_seen.0
+                    || timestamp.0 - t.last_seen.0 > self.stale_after_ns)
+            {
+                if timestamp.0 <= t.last_seen.0 {
+                    return Err(SpatialError::NonMonotonicTimestamp);
+                }
+                *t = ObstacleTrack::default();
+            }
+        }
+        let mut updated = 0;
+        for detection in detections {
+            let mut best = None;
+            for (i, t) in self.tracks.iter().enumerate() {
+                if !t.active || t.last_seen.0 == timestamp.0 {
+                    continue;
+                }
+                let dt = (timestamp.0 - t.last_seen.0) as f32 * 1.0e-9;
+                let predicted_x = t.position_m.x + t.velocity_m_s.x * dt;
+                let predicted_y = t.position_m.y + t.velocity_m_s.y * dt;
+                let predicted_z = t.position_m.z + t.velocity_m_s.z * dt;
+                let dx = detection.x - predicted_x;
+                let dy = detection.y - predicted_y;
+                let dz = detection.z - predicted_z;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if dt > 0.0
+                    && d2 <= self.association_distance_m * self.association_distance_m
+                    && best.map(|b: (usize, f32)| d2 < b.1).unwrap_or(true)
+                {
+                    best = Some((i, d2));
+                }
+            }
+            let slot = if let Some((i, _)) = best {
+                i
+            } else if let Some(i) = self.tracks.iter().position(|t| !t.active) {
+                i
+            } else {
+                continue;
+            };
+            let old = self.tracks[slot];
+            let velocity = if old.active {
+                let dt = (timestamp.0 - old.last_seen.0) as f32 * 1.0e-9;
+                Vec3::new(
+                    (detection.x - old.position_m.x) / dt,
+                    (detection.y - old.position_m.y) / dt,
+                    (detection.z - old.position_m.z) / dt,
+                )
+            } else {
+                Vec3::ZERO
+            };
+            let speed = libm::sqrtf(
+                velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z,
+            );
+            if !speed.is_finite() {
+                return Err(SpatialError::InvalidPoint);
+            }
+            let velocity = if speed > self.max_speed_m_s {
+                let s = self.max_speed_m_s / speed;
+                Vec3::new(velocity.x * s, velocity.y * s, velocity.z * s)
+            } else {
+                velocity
+            };
+            self.tracks[slot] = ObstacleTrack {
+                position_m: *detection,
+                velocity_m_s: velocity,
+                radius_m,
+                last_seen: timestamp,
+                hits: old.hits.saturating_add(1),
+                active: true,
+            };
+            updated += 1;
+        }
+        self.last_update_ns = Some(timestamp);
+        Ok(updated)
+    }
+
+    pub fn expire(&mut self, now: TimestampNs) {
+        for t in &mut self.tracks {
+            if t.active && now.0 >= t.last_seen.0 && now.0 - t.last_seen.0 > self.stale_after_ns {
+                *t = ObstacleTrack::default();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScanMatch {
+    /// Translation of current cloud relative to reference cloud.
+    pub translation_m: Vec3,
+    pub rms_residual_m: f32,
+    pub correspondences: usize,
+}
+
+/// Deterministic centroid-translation scan registration. Point order is assumed
+/// to represent correspondence; no rotation is estimated.
+pub fn match_scan_translation<const N: usize>(
+    reference: &PointCloud<N>,
+    current: &PointCloud<N>,
+    min_points: usize,
+    max_rms_m: f32,
+) -> Result<ScanMatch, SpatialError> {
+    if min_points == 0 || !max_rms_m.is_finite() || max_rms_m < 0.0 {
+        return Err(SpatialError::InvalidConfiguration);
+    }
+    if current.timestamp().0 <= reference.timestamp().0 {
+        return Err(SpatialError::NonMonotonicTimestamp);
+    }
+    if reference.len() != current.len() {
+        return Err(SpatialError::InsufficientPoints);
+    }
+    let count = reference.len();
+    if count < min_points {
+        return Err(SpatialError::InsufficientPoints);
+    }
+    let mut a = Vec3::ZERO;
+    let mut b = Vec3::ZERO;
+    for i in 0..count {
+        a.x += reference.points[i].position_m.x;
+        a.y += reference.points[i].position_m.y;
+        a.z += reference.points[i].position_m.z;
+        b.x += current.points[i].position_m.x;
+        b.y += current.points[i].position_m.y;
+        b.z += current.points[i].position_m.z;
+    }
+    let n = count as f32;
+    a.x /= n;
+    a.y /= n;
+    a.z /= n;
+    b.x /= n;
+    b.y /= n;
+    b.z /= n;
+    let delta = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+    let mut sum = 0.0;
+    for i in 0..count {
+        let p = reference.points[i].position_m;
+        let q = current.points[i].position_m;
+        let dx = (q.x - p.x) - delta.x;
+        let dy = (q.y - p.y) - delta.y;
+        let dz = (q.z - p.z) - delta.z;
+        sum += dx * dx + dy * dy + dz * dz;
+    }
+    let rms = libm::sqrtf(sum / n);
+    if !delta.is_finite() || !rms.is_finite() || rms > max_rms_m {
+        return Err(SpatialError::InvalidPoint);
+    }
+    Ok(ScanMatch {
+        translation_m: delta,
+        rms_residual_m: rms,
+        correspondences: count,
+    })
+}
+
+/// Bounded iterative closest-point configuration. ICP estimates a rigid 6-DoF
+/// transform that maps points from `source` into the `reference` frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IcpConfig {
+    /// Maximum Euclidean distance for accepting a nearest-neighbor pair.
+    pub max_correspondence_distance_m: f32,
+    /// Minimum accepted pairs per iteration.
+    pub min_correspondences: usize,
+    /// Maximum ICP refinement iterations.
+    pub max_iterations: usize,
+    /// Stop when translation and rotation updates are both below this tolerance.
+    pub transform_tolerance: f32,
+    /// Reject a final registration whose pair RMS exceeds this threshold.
+    pub max_rms_residual_m: f32,
+}
+
+impl Default for IcpConfig {
+    fn default() -> Self {
+        Self {
+            max_correspondence_distance_m: 1.0,
+            min_correspondences: 6,
+            max_iterations: 20,
+            transform_tolerance: 1.0e-4,
+            max_rms_residual_m: 0.25,
+        }
+    }
+}
+
+/// Rigid registration result mapping source-frame points into the reference frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IcpResult {
+    pub source_to_reference: Pose3,
+    pub rms_residual_m: f32,
+    pub correspondences: usize,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+#[inline]
+fn vec_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+#[inline]
+fn vec_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+#[inline]
+fn vec_scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3::new(a.x * s, a.y * s, a.z * s)
+}
+#[inline]
+fn vec_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+#[inline]
+fn vec_norm(a: Vec3) -> f32 {
+    libm::sqrtf(vec_dot(a, a))
+}
+#[inline]
+fn quaternion_normalized(q: Quaternion) -> Option<Quaternion> {
+    let n2 = q.norm_squared();
+    if !q.is_finite() || !n2.is_finite() || n2 <= 1.0e-12 {
+        return None;
+    }
+    let inv = 1.0 / libm::sqrtf(n2);
+    Some(Quaternion {
+        x: q.x * inv,
+        y: q.y * inv,
+        z: q.z * inv,
+        w: q.w * inv,
+    })
+}
+#[inline]
+fn quaternion_rotate(q: Quaternion, v: Vec3) -> Vec3 {
+    // q*v*q^-1, using the vector form for unit q.
+    let u = Vec3::new(q.x, q.y, q.z);
+    let uv = Vec3::new(
+        u.y * v.z - u.z * v.y,
+        u.z * v.x - u.x * v.z,
+        u.x * v.y - u.y * v.x,
+    );
+    let uuv = Vec3::new(
+        u.y * uv.z - u.z * uv.y,
+        u.z * uv.x - u.x * uv.z,
+        u.x * uv.y - u.y * uv.x,
+    );
+    vec_add(v, vec_add(vec_scale(uv, 2.0 * q.w), vec_scale(uuv, 2.0)))
+}
+#[inline]
+fn pose_transform(pose: Pose3, p: Vec3) -> Vec3 {
+    vec_add(quaternion_rotate(pose.orientation, p), pose.position_m)
+}
+#[inline]
+fn quaternion_multiply(a: Quaternion, b: Quaternion) -> Quaternion {
+    Quaternion {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+/// Solve the point-to-point rigid transform with Horn's quaternion method.
+/// Input arrays are bounded by the source-cloud capacity; no heap is used.
+fn rigid_transform_from_pairs<const K: usize>(
+    source: &[Vec3; K],
+    target: &[Vec3; K],
+    count: usize,
+) -> Option<Pose3> {
+    if count < 3 || count > K {
+        return None;
+    }
+    let mut cs = Vec3::ZERO;
+    let mut ct = Vec3::ZERO;
+    for i in 0..count {
+        cs = vec_add(cs, source[i]);
+        ct = vec_add(ct, target[i]);
+    }
+    let inv_n = 1.0 / count as f32;
+    cs = vec_scale(cs, inv_n);
+    ct = vec_scale(ct, inv_n);
+
+    // Cross-covariance S = sum((source-cs) * (target-ct)^T).
+    let mut s = [[0.0_f32; 3]; 3];
+    for i in 0..count {
+        let p = vec_sub(source[i], cs);
+        let q = vec_sub(target[i], ct);
+        let pv = [p.x, p.y, p.z];
+        let qv = [q.x, q.y, q.z];
+        for r in 0..3 {
+            for c in 0..3 {
+                s[r][c] += pv[r] * qv[c];
+            }
+        }
+    }
+    let (sxx, sxy, sxz) = (s[0][0], s[0][1], s[0][2]);
+    let (syx, syy, syz) = (s[1][0], s[1][1], s[1][2]);
+    let (szx, szy, szz) = (s[2][0], s[2][1], s[2][2]);
+    // Horn's symmetric 4x4 matrix, quaternion order [w,x,y,z].
+    let n = [
+        [sxx + syy + szz, syz - szy, szx - sxz, sxy - syx],
+        [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
+        [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
+        [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+    ];
+    // Power iteration on the shifted matrix keeps the iteration stable when
+    // the dominant eigenvalue is negative; adding a trace-scaled shift leaves
+    // eigenvectors unchanged. Fixed iteration count is deterministic.
+    let scale = libm::sqrtf(n.iter().flatten().map(|v| *v * *v).sum::<f32>()).max(1.0);
+    let mut qv = [1.0_f32, 0.0, 0.0, 0.0];
+    for _ in 0..64 {
+        let mut next = [0.0_f32; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                next[r] += (n[r][c] + if r == c { scale } else { 0.0 }) * qv[c];
+            }
+        }
+        let norm = libm::sqrtf(next.iter().map(|v| v * v).sum::<f32>());
+        if !norm.is_finite() || norm <= 1.0e-12 {
+            return None;
+        }
+        for v in &mut next {
+            *v /= norm;
+        }
+        qv = next;
+    }
+    let rotation = quaternion_normalized(Quaternion {
+        w: qv[0],
+        x: qv[1],
+        y: qv[2],
+        z: qv[3],
+    })?;
+    let translation = vec_sub(ct, quaternion_rotate(rotation, cs));
+    if !translation.is_finite() {
+        return None;
+    }
+    Some(Pose3 {
+        position_m: translation,
+        orientation: rotation,
+    })
+}
+
+/// Fixed-capacity nearest-neighbor point-to-point ICP.
+///
+/// Each iteration finds nearest reference points for the currently transformed
+/// source cloud, estimates an incremental rigid transform with Horn's method,
+/// and composes it into the source-to-reference pose. It is deterministic and
+/// allocation-free, but is a local optimizer: good initial overlap and suitable
+/// geometry are required. It does not claim point-to-plane ICP or SLAM.
+pub fn match_scan_icp<const R: usize, const S: usize>(
+    reference: &PointCloud<R>,
+    source: &PointCloud<S>,
+    config: IcpConfig,
+) -> Result<IcpResult, SpatialError> {
+    match_scan_icp_seeded(
+        reference,
+        source,
+        config,
+        Pose3 {
+            position_m: Vec3::ZERO,
+            orientation: Quaternion::IDENTITY,
+        },
+    )
+}
+
+/// Bounded point-to-point ICP initialized from a caller-provided pose prior.
+/// The prior maps `source` coordinates into the `reference` frame. Supplying
+/// an IMU/odometry prediction can improve convergence when scans have limited
+/// overlap or appreciable inter-frame motion. The prior is validated but is
+/// not treated as a measurement or a guarantee of convergence.
+pub fn match_scan_icp_seeded<const R: usize, const S: usize>(
+    reference: &PointCloud<R>,
+    source: &PointCloud<S>,
+    config: IcpConfig,
+    initial_guess: Pose3,
+) -> Result<IcpResult, SpatialError> {
+    match_scan_icp_seeded_impl(reference, source, config, initial_guess, false)
+}
+
+/// Seeded ICP with reciprocal nearest-neighbor correspondence filtering.
+/// A source point is retained only when its nearest reference point also
+/// selects that same source point as its nearest transformed source neighbor.
+/// This reduces many-to-one matches in clutter, at the cost of fewer pairs.
+pub fn match_scan_icp_reciprocal<const R: usize, const S: usize>(
+    reference: &PointCloud<R>,
+    source: &PointCloud<S>,
+    config: IcpConfig,
+) -> Result<IcpResult, SpatialError> {
+    match_scan_icp_seeded_impl(
+        reference,
+        source,
+        config,
+        Pose3 {
+            position_m: Vec3::ZERO,
+            orientation: Quaternion::IDENTITY,
+        },
+        true,
+    )
+}
+
+/// Reciprocal nearest-neighbor ICP initialized from a caller-provided pose prior.
+pub fn match_scan_icp_reciprocal_seeded<const R: usize, const S: usize>(
+    reference: &PointCloud<R>,
+    source: &PointCloud<S>,
+    config: IcpConfig,
+    initial_guess: Pose3,
+) -> Result<IcpResult, SpatialError> {
+    match_scan_icp_seeded_impl(reference, source, config, initial_guess, true)
+}
+
+fn match_scan_icp_seeded_impl<const R: usize, const S: usize>(
+    reference: &PointCloud<R>,
+    source: &PointCloud<S>,
+    config: IcpConfig,
+    initial_guess: Pose3,
+    reciprocal: bool,
+) -> Result<IcpResult, SpatialError> {
+    if config.min_correspondences < 3
+        || config.max_iterations == 0
+        || !config.max_correspondence_distance_m.is_finite()
+        || config.max_correspondence_distance_m <= 0.0
+        || !config.transform_tolerance.is_finite()
+        || config.transform_tolerance <= 0.0
+        || !config.max_rms_residual_m.is_finite()
+        || config.max_rms_residual_m < 0.0
+    {
+        return Err(SpatialError::InvalidConfiguration);
+    }
+    let initial_norm_squared = initial_guess.orientation.norm_squared();
+    if !initial_guess.position_m.is_finite()
+        || !initial_guess.orientation.is_finite()
+        || !initial_norm_squared.is_finite()
+        || (initial_norm_squared - 1.0).abs() > 1.0e-3
+    {
+        return Err(SpatialError::InvalidConfiguration);
+    }
+    if source.timestamp().0 <= reference.timestamp().0 {
+        return Err(SpatialError::NonMonotonicTimestamp);
+    }
+    if reference.len() < config.min_correspondences || source.len() < config.min_correspondences {
+        return Err(SpatialError::InsufficientPoints);
+    }
+
+    let max_d2 = config.max_correspondence_distance_m * config.max_correspondence_distance_m;
+    let mut pose = initial_guess;
+    let mut final_rms = f32::INFINITY;
+    let mut final_count = 0usize;
+    let mut converged = false;
+    let mut iterations = 0usize;
+
+    for iteration in 0..config.max_iterations {
+        let mut paired_source = [Vec3::ZERO; S];
+        let mut paired_target = [Vec3::ZERO; S];
+        let mut count = 0usize;
+        for (source_index, point) in source.points().iter().enumerate() {
+            let transformed = pose_transform(pose, point.position_m);
+            let mut best: Option<(usize, f32)> = None;
+            for (target_index, target_point) in reference.points().iter().enumerate() {
+                let delta = vec_sub(target_point.position_m, transformed);
+                let d2 = vec_dot(delta, delta);
+                if d2.is_finite() && d2 <= max_d2 && best.map(|b| d2 < b.1).unwrap_or(true) {
+                    best = Some((target_index, d2));
+                }
+            }
+            if let Some((target_index, _)) = best {
+                if reciprocal {
+                    let target = reference.points()[target_index].position_m;
+                    let mut reverse_best: Option<(usize, f32)> = None;
+                    for (reverse_index, reverse_point) in source.points().iter().enumerate() {
+                        let reverse_transformed = pose_transform(pose, reverse_point.position_m);
+                        let delta = vec_sub(reverse_transformed, target);
+                        let d2 = vec_dot(delta, delta);
+                        if d2.is_finite() && reverse_best.map(|b| d2 < b.1).unwrap_or(true) {
+                            reverse_best = Some((reverse_index, d2));
+                        }
+                    }
+                    if reverse_best.map(|b| b.0) != Some(source_index) {
+                        continue;
+                    }
+                }
+                if count == S {
+                    return Err(SpatialError::CapacityExceeded);
+                }
+                paired_source[count] = transformed;
+                paired_target[count] = reference.points()[target_index].position_m;
+                count += 1;
+            }
+        }
+        if count < config.min_correspondences {
+            return Err(SpatialError::InsufficientPoints);
+        }
+        let incremental = rigid_transform_from_pairs(&paired_source, &paired_target, count)
+            .ok_or(SpatialError::InvalidPoint)?;
+        let update_translation = vec_norm(incremental.position_m);
+        let update_rotation = 2.0 * libm::acosf(incremental.orientation.w.abs().min(1.0));
+        pose.position_m = vec_add(
+            quaternion_rotate(incremental.orientation, pose.position_m),
+            incremental.position_m,
+        );
+        pose.orientation = quaternion_normalized(quaternion_multiply(
+            incremental.orientation,
+            pose.orientation,
+        ))
+        .ok_or(SpatialError::InvalidPoint)?;
+
+        let mut residual_sum = 0.0_f32;
+        for i in 0..count {
+            // The pairs are the compressed accepted correspondences from this
+            // iteration. Apply only the incremental fit to those source points.
+            let transformed_pair = pose_transform(incremental, paired_source[i]);
+            let delta = vec_sub(transformed_pair, paired_target[i]);
+            residual_sum += vec_dot(delta, delta);
+        }
+        final_rms = libm::sqrtf(residual_sum / count as f32);
+        final_count = count;
+        iterations = iteration + 1;
+        if !final_rms.is_finite() {
+            return Err(SpatialError::InvalidPoint);
+        }
+        if update_translation <= config.transform_tolerance
+            && update_rotation <= config.transform_tolerance
+        {
+            converged = true;
+            break;
+        }
+    }
+    if final_rms > config.max_rms_residual_m {
+        return Err(SpatialError::InvalidPoint);
+    }
+    Ok(IcpResult {
+        source_to_reference: pose,
+        rms_residual_m: final_rms,
+        correspondences: final_count,
+        iterations,
+        converged,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LioState {
+    pub timestamp: TimestampNs,
+    pub position_m: Vec3,
+    pub velocity_m_s: Vec3,
+    pub scan_corrections: u32,
+}
+
+/// IMU-predicted translational state with gated LiDAR scan-translation correction.
+/// Acceleration must already be rotated into the world frame and gravity-compensated
+/// by the attitude/sensor-fusion layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LidarInertialOdometry {
+    state: LioState,
+    max_dt_s: f32,
+    scan_gain: f32,
+    max_scan_correction_m: f32,
+}
+
+impl LidarInertialOdometry {
+    pub fn new(
+        timestamp: TimestampNs,
+        position_m: Vec3,
+        max_dt_s: f32,
+        scan_gain: f32,
+        max_scan_correction_m: f32,
+    ) -> Result<Self, SpatialError> {
+        if !position_m.is_finite()
+            || !max_dt_s.is_finite()
+            || max_dt_s <= 0.0
+            || !scan_gain.is_finite()
+            || !(0.0..=1.0).contains(&scan_gain)
+            || !max_scan_correction_m.is_finite()
+            || max_scan_correction_m <= 0.0
+        {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        Ok(Self {
+            state: LioState {
+                timestamp,
+                position_m,
+                velocity_m_s: Vec3::ZERO,
+                scan_corrections: 0,
+            },
+            max_dt_s,
+            scan_gain,
+            max_scan_correction_m,
+        })
+    }
+
+    pub const fn current(&self) -> LioState {
+        self.state
+    }
+
+    pub fn predict_imu(
+        &mut self,
+        timestamp: TimestampNs,
+        acceleration_world_m_s2: Vec3,
+    ) -> Result<LioState, SpatialError> {
+        if !acceleration_world_m_s2.is_finite() {
+            return Err(SpatialError::InvalidPoint);
+        }
+        if timestamp.0 <= self.state.timestamp.0 {
+            return Err(SpatialError::NonMonotonicTimestamp);
+        }
+        let dt = (timestamp.0 - self.state.timestamp.0) as f32 * 1.0e-9;
+        if !dt.is_finite() || dt <= 0.0 || dt > self.max_dt_s {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        let a = acceleration_world_m_s2;
+        let p = self.state.position_m;
+        let v = self.state.velocity_m_s;
+        let next_p = Vec3::new(
+            p.x + v.x * dt + 0.5 * a.x * dt * dt,
+            p.y + v.y * dt + 0.5 * a.y * dt * dt,
+            p.z + v.z * dt + 0.5 * a.z * dt * dt,
+        );
+        let next_v = Vec3::new(v.x + a.x * dt, v.y + a.y * dt, v.z + a.z * dt);
+        if !next_p.is_finite() || !next_v.is_finite() {
+            return Err(SpatialError::InvalidPoint);
+        }
+        self.state.position_m = next_p;
+        self.state.velocity_m_s = next_v;
+        self.state.timestamp = timestamp;
+        Ok(self.state)
+    }
+
+    /// Correct predicted position using an absolute scan-matched world position; large jumps are rejected.
+    pub fn correct_scan(
+        &mut self,
+        timestamp: TimestampNs,
+        scan_position_world_m: Vec3,
+    ) -> Result<LioState, SpatialError> {
+        if !scan_position_world_m.is_finite() {
+            return Err(SpatialError::InvalidPoint);
+        }
+        if timestamp.0 != self.state.timestamp.0 {
+            return Err(SpatialError::NonMonotonicTimestamp);
+        }
+        let dx = scan_position_world_m.x - self.state.position_m.x;
+        let dy = scan_position_world_m.y - self.state.position_m.y;
+        let dz = scan_position_world_m.z - self.state.position_m.z;
+        let norm = libm::sqrtf(dx * dx + dy * dy + dz * dz);
+        if !norm.is_finite() || norm > self.max_scan_correction_m {
+            return Err(SpatialError::InvalidPoint);
+        }
+        self.state.position_m = Vec3::new(
+            self.state.position_m.x + dx * self.scan_gain,
+            self.state.position_m.y + dy * self.scan_gain,
+            self.state.position_m.z + dz * self.scan_gain,
+        );
+        self.state.scan_corrections = self.state.scan_corrections.saturating_add(1);
+        Ok(self.state)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoxelPath<const N: usize> {
+    pub cells: [VoxelCoord; N],
+    pub len: usize,
+}
+
+/// Six-connected deterministic A* on the 3D occupancy volume. Unknown and
+/// occupied cells, plus the requested inflation neighbourhood, are blocked.
+pub fn plan_3d<const N: usize>(
+    map: &VoxelMap<N>,
+    start: VoxelCoord,
+    goal: VoxelCoord,
+    inflation_cells: usize,
+) -> Result<VoxelPath<N>, SpatialError> {
+    let start_i = map
+        .flat_index(start)
+        .ok_or(SpatialError::InvalidCoordinate)?;
+    let goal_i = map
+        .flat_index(goal)
+        .ok_or(SpatialError::InvalidCoordinate)?;
+    if !map.is_traversable(start, inflation_cells) || !map.is_traversable(goal, inflation_cells) {
+        return Err(SpatialError::NoPath);
+    }
+    let mut g = [u32::MAX; N];
+    let mut parent = [usize::MAX; N];
+    let mut open = [false; N];
+    let mut closed = [false; N];
+    g[start_i] = 0;
+    open[start_i] = true;
+    let mut found = false;
+    let total = map.dims[0] * map.dims[1] * map.dims[2];
+    for _ in 0..total {
+        let mut current = None;
+        let mut best = u32::MAX;
+        for i in 0..total {
+            if open[i] {
+                let c = decode_index(map, i);
+                let h = manhattan(c, goal);
+                let f = g[i].saturating_add(h as u32);
+                if f < best {
+                    best = f;
+                    current = Some(i);
+                }
+            }
+        }
+        let Some(ci) = current else {
+            break;
+        };
+        if ci == goal_i {
+            found = true;
+            break;
+        }
+        open[ci] = false;
+        closed[ci] = true;
+        let c = decode_index(map, ci);
+        let neighbours = [
+            offset(c, -1, 0, 0),
+            offset(c, 1, 0, 0),
+            offset(c, 0, -1, 0),
+            offset(c, 0, 1, 0),
+            offset(c, 0, 0, -1),
+            offset(c, 0, 0, 1),
+        ];
+        for next in neighbours.into_iter().flatten() {
+            if !map.is_traversable(next, inflation_cells) {
+                continue;
+            }
+            let ni = map.flat_index(next).unwrap();
+            if closed[ni] {
+                continue;
+            }
+            let tentative = g[ci].saturating_add(1);
+            if tentative < g[ni] {
+                g[ni] = tentative;
+                parent[ni] = ci;
+                open[ni] = true;
+            }
+        }
+    }
+    if !found {
+        return Err(SpatialError::NoPath);
+    }
+    let mut path = VoxelPath {
+        cells: [VoxelCoord::default(); N],
+        len: 0,
+    };
+    let mut cursor = goal_i;
+    loop {
+        if path.len == N {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        path.cells[path.len] = decode_index(map, cursor);
+        path.len += 1;
+        if cursor == start_i {
+            break;
+        }
+        cursor = parent[cursor];
+        if cursor == usize::MAX {
+            return Err(SpatialError::NoPath);
+        }
+    }
+    path.cells[..path.len].reverse();
+    Ok(path)
+}
+
+fn decode_index<const N: usize>(map: &VoxelMap<N>, i: usize) -> VoxelCoord {
+    let x = i % map.dims[0];
+    let yz = i / map.dims[0];
+    let y = yz % map.dims[1];
+    let z = yz / map.dims[1];
+    VoxelCoord { x, y, z }
+}
+fn manhattan(a: VoxelCoord, b: VoxelCoord) -> usize {
+    a.x.abs_diff(b.x) + a.y.abs_diff(b.y) + a.z.abs_diff(b.z)
+}
+fn offset(c: VoxelCoord, dx: isize, dy: isize, dz: isize) -> Option<VoxelCoord> {
+    let x = c.x.checked_add_signed(dx)?;
+    let y = c.y.checked_add_signed(dy)?;
+    let z = c.z.checked_add_signed(dz)?;
+    Some(VoxelCoord { x, y, z })
+}
+
+/// Sample each path segment at half-cell intervals and reject any blocked voxel.
+pub fn validate_path<const N: usize>(
+    map: &VoxelMap<N>,
+    path: &VoxelPath<N>,
+    inflation_cells: usize,
+) -> bool {
+    if path.len == 0 || path.len > N {
+        return false;
+    }
+    for i in 0..path.len {
+        if !map.is_traversable(path.cells[i], inflation_cells) {
+            return false;
+        }
+        if i > 0 {
+            let a = path.cells[i - 1];
+            let b = path.cells[i];
+            let steps = manhattan(a, b) * 2;
+            for s in 0..=steps {
+                let t = if steps == 0 {
+                    0.0
+                } else {
+                    s as f32 / steps as f32
+                };
+                let c = VoxelCoord {
+                    x: libm::roundf(a.x as f32 + (b.x as f32 - a.x as f32) * t) as usize,
+                    y: libm::roundf(a.y as f32 + (b.y as f32 - a.y as f32) * t) as usize,
+                    z: libm::roundf(a.z as f32 + (b.z as f32 - a.z as f32) * t) as usize,
+                };
+                if !map.is_traversable(c, inflation_cells) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(x: f32, y: f32, z: f32) -> LidarPoint {
+        LidarPoint {
+            position_m: Vec3::new(x, y, z),
+            intensity: 1.0,
+        }
+    }
+
+    #[test]
+    fn point_cloud_is_fixed_capacity_and_rejects_nonfinite() {
+        let mut c = PointCloud::<1>::new(TimestampNs(1));
+        assert_eq!(c.push(point(1.0, 0.0, 0.0)), Ok(()));
+        assert_eq!(
+            c.push(point(2.0, 0.0, 0.0)),
+            Err(SpatialError::CapacityExceeded)
+        );
+        assert_eq!(
+            c.push(point(f32::NAN, 0.0, 0.0)),
+            Err(SpatialError::InvalidPoint)
+        );
+    }
+
+    #[test]
+    fn preprocessing_filters_and_merges_voxels() {
+        let mut c = PointCloud::<4>::new(TimestampNs(5));
+        c.push(point(1.01, 0.0, 0.0)).unwrap();
+        c.push(point(1.04, 0.0, 0.0)).unwrap();
+        c.push(point(0.01, 0.0, 0.0)).unwrap();
+        c.push(point(2.0, 0.0, 0.0)).unwrap();
+        let (out, s) = preprocess::<4, 4>(
+            &c,
+            FilterConfig {
+                min_range_m: 0.1,
+                max_range_m: 10.0,
+                min_intensity: 0.0,
+                voxel_size_m: 0.1,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(s.merged_points, 1);
+        assert_eq!(s.rejected_range, 1);
+        assert!((out.points()[0].position_m.x - 1.025).abs() < 1e-5);
+    }
+
+    #[test]
+    fn spatial_index_returns_nearest_and_radius_matches() {
+        let mut c = PointCloud::<3>::new(TimestampNs(1));
+        c.push(point(3.0, 0.0, 0.0)).unwrap();
+        c.push(point(1.0, 0.0, 0.0)).unwrap();
+        c.push(point(2.0, 0.0, 0.0)).unwrap();
+        let index = BoundedSpatialIndex::<3>::build(&c).unwrap();
+        let nearest = index.nearest(Vec3::new(1.2, 0.0, 0.0), 1.0).unwrap();
+        assert_eq!(nearest.0, 1);
+        assert!((nearest.1 - 0.04).abs() < 1e-5);
+        let mut hits = [0usize; 3];
+        assert_eq!(
+            index.within_radius(Vec3::new(2.0, 0.0, 0.0), 1.01, &mut hits),
+            Ok(3)
+        );
+    }
+
+    #[test]
+    fn quaternion_transform_rotates_and_translates() {
+        let q = Quaternion {
+            x: 0.0,
+            y: 0.0,
+            z: core::f32::consts::FRAC_1_SQRT_2,
+            w: core::f32::consts::FRAC_1_SQRT_2,
+        };
+        let p = PoseTransform {
+            translation_m: Vec3::new(1.0, 2.0, 0.0),
+            orientation: q,
+        }
+        .transform(Vec3::new(1.0, 0.0, 0.0));
+        assert!((p.x - 1.0).abs() < 1e-5 && (p.y - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn voxel_ray_marks_free_space_and_occupied_endpoint() {
+        let mut m = VoxelMap::<128>::new(Vec3::ZERO, 1.0, [8, 4, 4]).unwrap();
+        m.integrate_ray(Vec3::new(0.5, 0.5, 0.5), Vec3::new(4.5, 0.5, 0.5))
+            .unwrap();
+        assert_eq!(
+            m.state(VoxelCoord { x: 1, y: 0, z: 0 }),
+            Some(CellState::Free)
+        );
+        assert_eq!(
+            m.state(VoxelCoord { x: 4, y: 0, z: 0 }),
+            Some(CellState::Occupied)
+        );
+    }
+
+    #[test]
+    fn unknown_cells_are_not_traversable() {
+        let m = VoxelMap::<64>::new(Vec3::ZERO, 1.0, [4, 4, 4]).unwrap();
+        assert!(!m.is_traversable(VoxelCoord { x: 1, y: 1, z: 1 }, 0));
+    }
+
+    #[test]
+    fn dynamic_tracker_estimates_velocity_and_expires() {
+        let mut t = DynamicObstacleTracker::<2>::new(2.0, 1_000_000_000, 5.0).unwrap();
+        t.update(TimestampNs(1_000_000_000), &[Vec3::new(1.0, 0.0, 0.0)], 0.2)
+            .unwrap();
+        t.update(TimestampNs(2_000_000_000), &[Vec3::new(2.0, 0.0, 0.0)], 0.2)
+            .unwrap();
+        assert!((t.tracks()[0].velocity_m_s.x - 1.0).abs() < 1e-5);
+        t.expire(TimestampNs(3_000_000_001));
+        assert!(!t.tracks()[0].active);
+        t.update(TimestampNs(4_000_000_000), &[Vec3::new(4.0, 0.0, 0.0)], 0.2)
+            .unwrap();
+        assert_eq!(t.tracks()[0].hits, 1);
+    }
+
+    #[test]
+    fn dynamic_tracker_rejects_nonmonotonic_frame_timestamps() {
+        let mut tracker = DynamicObstacleTracker::<1>::new(1.0, 1_000_000_000, 3.0).unwrap();
+        tracker
+            .update(TimestampNs(20), &[Vec3::new(1.0, 0.0, 0.0)], 0.2)
+            .unwrap();
+        assert_eq!(
+            tracker.update(TimestampNs(19), &[], 0.2),
+            Err(SpatialError::NonMonotonicTimestamp)
+        );
+    }
+
+    #[test]
+    fn predicted_dynamic_obstacles_are_inserted_into_the_occupancy_map() {
+        let mut tracker = DynamicObstacleTracker::<2>::new(2.0, 2_000_000_000, 5.0).unwrap();
+        tracker
+            .update(TimestampNs(1_000_000_000), &[Vec3::new(2.0, 2.0, 1.0)], 0.3)
+            .unwrap();
+        tracker
+            .update(TimestampNs(2_000_000_000), &[Vec3::new(3.0, 2.0, 1.0)], 0.3)
+            .unwrap();
+        let mut map = VoxelMap::<125>::new(Vec3::ZERO, 1.0, [5, 5, 5]).unwrap();
+        for z in 0..5 {
+            for y in 0..5 {
+                for x in 0..5 {
+                    map.set(VoxelCoord { x, y, z }, CellState::Free).unwrap();
+                }
+            }
+        }
+        assert!(map.mark_dynamic_obstacles(tracker.tracks(), 0.5).unwrap() > 0);
+        assert_eq!(
+            map.state(VoxelCoord { x: 3, y: 2, z: 1 }),
+            Some(CellState::Occupied)
+        );
+    }
+
+    #[test]
+    fn scan_match_recovers_translation_with_low_residual() {
+        let mut a = PointCloud::<4>::new(TimestampNs(1));
+        let mut b = PointCloud::<4>::new(TimestampNs(2));
+        for (x, y, z) in [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        ] {
+            a.push(point(x, y, z)).unwrap();
+            b.push(point(x + 0.5, y - 0.25, z + 0.1)).unwrap();
+        }
+        let m = match_scan_translation(&a, &b, 3, 0.001).unwrap();
+        assert!((m.translation_m.x - 0.5).abs() < 1e-5);
+        assert!(m.rms_residual_m < 1e-5);
+    }
+
+    #[test]
+    fn lio_prediction_and_scan_correction_are_gated() {
+        let mut l =
+            LidarInertialOdometry::new(TimestampNs(1_000_000_000), Vec3::ZERO, 0.1, 0.5, 2.0)
+                .unwrap();
+        l.predict_imu(TimestampNs(1_020_000_000), Vec3::new(1.0, 0.0, 0.0))
+            .unwrap();
+        let s = l
+            .correct_scan(TimestampNs(1_020_000_000), Vec3::new(0.1, 0.0, 0.0))
+            .unwrap();
+        assert!(s.position_m.x > 0.05);
+        assert_eq!(s.scan_corrections, 1);
+        assert_eq!(
+            l.correct_scan(TimestampNs(1_020_000_000), Vec3::new(10.0, 0.0, 0.0)),
+            Err(SpatialError::InvalidPoint)
+        );
+    }
+
+    #[test]
+    fn planner_routes_around_3d_obstacle_and_validates_path() {
+        let mut m = VoxelMap::<125>::new(Vec3::ZERO, 1.0, [5, 5, 5]).unwrap();
+        for z in 0..5 {
+            for y in 0..5 {
+                for x in 0..5 {
+                    m.set(VoxelCoord { x, y, z }, CellState::Free).unwrap();
+                }
+            }
+        }
+        m.set(VoxelCoord { x: 2, y: 2, z: 0 }, CellState::Occupied)
+            .unwrap();
+        let path = plan_3d(
+            &m,
+            VoxelCoord { x: 0, y: 2, z: 0 },
+            VoxelCoord { x: 4, y: 2, z: 0 },
+            0,
+        )
+        .unwrap();
+        assert!(validate_path(&m, &path, 0));
+        assert!(path.len > 5);
+    }
+
+    #[test]
+    fn planner_rejects_unknown_and_inflated_collision_cells() {
+        let mut m = VoxelMap::<27>::new(Vec3::ZERO, 1.0, [3, 3, 3]).unwrap();
+        for z in 0..3 {
+            for y in 0..3 {
+                for x in 0..3 {
+                    m.set(VoxelCoord { x, y, z }, CellState::Free).unwrap();
+                }
+            }
+        }
+        m.set(VoxelCoord { x: 1, y: 1, z: 1 }, CellState::Occupied)
+            .unwrap();
+        assert_eq!(
+            plan_3d(
+                &m,
+                VoxelCoord { x: 0, y: 1, z: 1 },
+                VoxelCoord { x: 2, y: 1, z: 1 },
+                1
+            ),
+            Err(SpatialError::NoPath)
+        );
+    }
+
+    #[test]
+    fn icp_recovers_small_six_dof_transform() {
+        let mut reference = PointCloud::<12>::new(TimestampNs(10));
+        let mut source = PointCloud::<12>::new(TimestampNs(20));
+        let truth = Pose3 {
+            position_m: Vec3::new(0.15, -0.10, 0.05),
+            orientation: Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: libm::sinf(0.06),
+                w: libm::cosf(0.06),
+            },
+        };
+        let reference_points = [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.1),
+            (0.0, 1.2, 0.2),
+            (0.2, 0.1, 1.1),
+            (1.3, 0.8, 0.4),
+            (0.4, 1.5, 1.0),
+            (1.8, 0.2, 1.3),
+            (0.7, 1.1, 1.7),
+            (2.0, 1.4, 0.2),
+            (1.2, 2.1, 1.4),
+            (2.2, 0.7, 2.0),
+            (0.3, 2.3, 0.8),
+        ];
+        let inverse_rotation = Quaternion {
+            x: -truth.orientation.x,
+            y: -truth.orientation.y,
+            z: -truth.orientation.z,
+            w: truth.orientation.w,
+        };
+        for (x, y, z) in reference_points {
+            let target = Vec3::new(x, y, z);
+            reference.push(point(x, y, z)).unwrap();
+            let source_point =
+                quaternion_rotate(inverse_rotation, vec_sub(target, truth.position_m));
+            source
+                .push(LidarPoint {
+                    position_m: source_point,
+                    intensity: 1.0,
+                })
+                .unwrap();
+        }
+        let result = match_scan_icp(
+            &reference,
+            &source,
+            IcpConfig {
+                max_correspondence_distance_m: 0.8,
+                min_correspondences: 8,
+                max_iterations: 40,
+                transform_tolerance: 1.0e-5,
+                max_rms_residual_m: 0.15,
+            },
+        )
+        .unwrap();
+        assert!(result.converged, "ICP did not converge: {:?}", result);
+        assert!(
+            result.rms_residual_m < 0.02,
+            "residual: {}",
+            result.rms_residual_m
+        );
+        assert!((result.source_to_reference.position_m.x - truth.position_m.x).abs() < 0.03);
+        assert!((result.source_to_reference.position_m.y - truth.position_m.y).abs() < 0.03);
+        assert!((result.source_to_reference.position_m.z - truth.position_m.z).abs() < 0.03);
+        let q = result.source_to_reference.orientation;
+        let dot = q.x * truth.orientation.x
+            + q.y * truth.orientation.y
+            + q.z * truth.orientation.z
+            + q.w * truth.orientation.w;
+        assert!(dot.abs() > 0.995, "orientation mismatch: {:?}", q);
+    }
+
+    #[test]
+    fn seeded_icp_refines_pose_prior_and_rejects_invalid_prior() {
+        let mut reference = PointCloud::<8>::new(TimestampNs(10));
+        let mut source = PointCloud::<8>::new(TimestampNs(20));
+        let truth = Pose3 {
+            position_m: Vec3::new(0.12, -0.08, 0.04),
+            orientation: Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: libm::sinf(0.04),
+                w: libm::cosf(0.04),
+            },
+        };
+        let targets = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.2),
+            Vec3::new(0.0, 1.1, 0.1),
+            Vec3::new(0.2, 0.3, 1.0),
+            Vec3::new(1.4, 0.7, 0.5),
+            Vec3::new(0.5, 1.6, 1.2),
+            Vec3::new(1.8, 0.4, 1.4),
+            Vec3::new(0.8, 1.3, 1.8),
+        ];
+        let inverse_rotation = Quaternion {
+            x: -truth.orientation.x,
+            y: -truth.orientation.y,
+            z: -truth.orientation.z,
+            w: truth.orientation.w,
+        };
+        for target in targets {
+            reference.push(point(target.x, target.y, target.z)).unwrap();
+            let source_point =
+                quaternion_rotate(inverse_rotation, vec_sub(target, truth.position_m));
+            source
+                .push(point(source_point.x, source_point.y, source_point.z))
+                .unwrap();
+        }
+
+        let result = match_scan_icp_seeded(
+            &reference,
+            &source,
+            IcpConfig {
+                max_correspondence_distance_m: 0.2,
+                min_correspondences: 6,
+                max_iterations: 5,
+                transform_tolerance: 1.0e-4,
+                max_rms_residual_m: 0.01,
+            },
+            truth,
+        )
+        .unwrap();
+        assert!(
+            result.converged,
+            "seeded ICP did not converge: {:?}",
+            result
+        );
+        assert!(result.rms_residual_m < 0.001);
+        assert!((result.source_to_reference.position_m.x - truth.position_m.x).abs() < 0.002);
+        assert!((result.source_to_reference.position_m.y - truth.position_m.y).abs() < 0.002);
+        assert!((result.source_to_reference.position_m.z - truth.position_m.z).abs() < 0.002);
+
+        let reciprocal_result = match_scan_icp_reciprocal_seeded(
+            &reference,
+            &source,
+            IcpConfig {
+                max_correspondence_distance_m: 0.2,
+                min_correspondences: 6,
+                max_iterations: 5,
+                transform_tolerance: 1.0e-4,
+                max_rms_residual_m: 0.01,
+            },
+            truth,
+        )
+        .unwrap();
+        assert!(reciprocal_result.converged);
+        assert!(reciprocal_result.rms_residual_m < 0.001);
+        assert_eq!(reciprocal_result.correspondences, 8);
+
+        let invalid_prior = Pose3 {
+            position_m: Vec3::ZERO,
+            orientation: Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 0.0,
+            },
+        };
+        assert_eq!(
+            match_scan_icp_seeded(&reference, &source, IcpConfig::default(), invalid_prior),
+            Err(SpatialError::InvalidConfiguration),
+        );
+    }
+
+    #[test]
+    fn reciprocal_icp_rejects_duplicate_source_to_single_target_matches() {
+        let mut reference = PointCloud::<6>::new(TimestampNs(10));
+        let mut source = PointCloud::<7>::new(TimestampNs(20));
+        let points = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.1),
+            Vec3::new(0.0, 1.2, 0.2),
+            Vec3::new(0.2, 0.1, 1.1),
+            Vec3::new(1.3, 0.8, 0.4),
+            Vec3::new(0.4, 1.5, 1.0),
+        ];
+        for p in points {
+            reference.push(point(p.x, p.y, p.z)).unwrap();
+            source.push(point(p.x, p.y, p.z)).unwrap();
+        }
+        // An additional source point duplicates an existing target. Standard
+        // nearest-neighbor matching can count it; reciprocal matching should
+        // retain only the source that is the target's reverse nearest neighbor.
+        source.push(point(0.0, 0.0, 0.0)).unwrap();
+        let config = IcpConfig {
+            max_correspondence_distance_m: 0.05,
+            min_correspondences: 6,
+            max_iterations: 8,
+            transform_tolerance: 1.0e-5,
+            max_rms_residual_m: 0.01,
+        };
+        let plain = match_scan_icp(&reference, &source, config).unwrap();
+        let reciprocal = match_scan_icp_reciprocal(&reference, &source, config).unwrap();
+        assert_eq!(plain.correspondences, 7);
+        assert_eq!(reciprocal.correspondences, 6);
+        assert!(reciprocal.rms_residual_m < 0.001);
+    }
+
+    #[test]
+    fn icp_rejects_distant_source_and_reference_outliers() {
+        let mut reference = PointCloud::<8>::new(TimestampNs(10));
+        let mut source = PointCloud::<8>::new(TimestampNs(20));
+        let inliers = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.1),
+            Vec3::new(0.0, 1.2, 0.2),
+            Vec3::new(0.2, 0.1, 1.1),
+            Vec3::new(1.3, 0.8, 0.4),
+            Vec3::new(0.4, 1.5, 1.0),
+        ];
+        for p in inliers {
+            reference.push(point(p.x, p.y, p.z)).unwrap();
+            source.push(point(p.x, p.y, p.z)).unwrap();
+        }
+        // These points are deliberately outside the configured correspondence
+        // radius and must not contaminate the rigid fit or RMS residual.
+        reference.push(point(20.0, -15.0, 9.0)).unwrap();
+        source.push(point(-18.0, 12.0, 25.0)).unwrap();
+
+        let config = IcpConfig {
+            max_correspondence_distance_m: 0.05,
+            min_correspondences: 6,
+            max_iterations: 8,
+            transform_tolerance: 1.0e-5,
+            max_rms_residual_m: 0.01,
+        };
+        let plain = match_scan_icp(&reference, &source, config).unwrap();
+        let reciprocal = match_scan_icp_reciprocal(&reference, &source, config).unwrap();
+        assert_eq!(plain.correspondences, 6);
+        assert_eq!(reciprocal.correspondences, 6);
+        assert!(plain.rms_residual_m < 0.001);
+        assert!(reciprocal.rms_residual_m < 0.001);
+        assert!(plain.converged);
+        assert!(reciprocal.converged);
+    }
+
+    #[test]
+    fn icp_rejects_invalid_config_and_insufficient_correspondences() {
+        let reference = PointCloud::<4>::new(TimestampNs(1));
+        let source = PointCloud::<4>::new(TimestampNs(2));
+        assert_eq!(
+            match_scan_icp(
+                &reference,
+                &source,
+                IcpConfig {
+                    max_iterations: 0,
+                    ..IcpConfig::default()
+                }
+            ),
+            Err(SpatialError::InvalidConfiguration)
+        );
+        assert_eq!(
+            match_scan_icp(
+                &reference,
+                &source,
+                IcpConfig {
+                    min_correspondences: 3,
+                    ..IcpConfig::default()
+                }
+            ),
+            Err(SpatialError::InsufficientPoints)
+        );
+    }
+}

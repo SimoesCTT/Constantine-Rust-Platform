@@ -1,0 +1,69 @@
+AERA D27 complete source project — R3, storage-gated acceptance
+======================================================
+
+This is a COMPLETE, STANDALONE AERA source project based on the accepted D26 R3 source.
+It includes the full Cargo workspace, ABI crate, all kernel modules, bootloader
+files, canonical scripts/mkiso.sh, run-qemu.sh, all earlier verifiers, D27 stress
+implementation, corrected T11-A storage fixture, documentation and runtime logs.
+
+GIT / WORKTREE SAFETY
+---------------------
+This archive deliberately does NOT contain a .git directory. Apply it to the
+existing AERA Git working tree. It does not initialize, reset, clean, or replace
+the repository. Preserve any local work before overlaying files. The manifest
+is a full stable-source manifest; generated logs and OVMF variable state are
+excluded because the launcher rotates logs and QEMU mutates OVMF variables.
+
+Before applying, from the existing repository root:
+  git status --short --branch
+  git diff --binary > /tmp/aera-pre-d27-r2-working-tree.patch
+  git diff --cached --binary > /tmp/aera-pre-d27-r2-index.patch
+
+Extract to a temporary directory and copy the overlay into the existing tree:
+  mkdir -p /tmp/aera-d27-r2
+  unzip -q AERA-D27-multi-AP-stress-R2-storage-gated.zip -d /tmp/aera-d27-r2
+  cp -a /tmp/aera-d27-r2/. .
+
+The overlay has no .git directory, so the existing .git metadata is untouched.
+Review the resulting changes with:
+  git status --short --branch
+  git diff -- AERA-README.md doc kernel/src/main.rs kernel/src/percpu_scheduler.rs run-qemu.sh scripts
+
+FULL ACCEPTANCE GATE
+--------------------
+D27's verifier now calls scripts/verify-t11-storage.sh first. That verifier
+calls verify-d26.sh, which calls verify-d25.sh. Thus the D27 acceptance command
+requires, in the same QEMU run:
+  * D24/D25 topology, AP lifecycle, cross-core, XSTATE and regression checks;
+  * D26 per-CPU cooperative queues, affinity, migration and callback checks;
+  * existing kernel-thread and Ring-3 process/syscall/TheLevel/CopperList tests;
+  * zero timer-preemption failures and permanent kernel idle;
+  * AHCI disk initialization and real GPT EFI partition discovery;
+  * FAT32 mount with runtime cluster_count > 65,525;
+  * exact short-name and long-filename reads and directory enumeration;
+  * D27 16-wave multi-AP stress, 417 callbacks, 48 queued migrations,
+    concurrent three-AP rendezvous, capacity rejection and recovery.
+
+The R1 run at 19:29:08 passed D25/D26 and initialized AHCI/GPT but FAT32 mount
+failed. R1 discarded FsError and the disk image/BPB was not retained; the exact
+rejected condition is unproven. R2's disk builder uses a 512 MiB minimum,
+explicit 8-sector (4 KiB) clusters, and validates the FAT32 BPB before creating
+test files. The kernel prints the concrete FsError if mount still fails.
+
+The D27 source has NOT been compiled or runtime verified in the authoring
+environment (Cargo, rustc and QEMU are unavailable here). The 19:29:08 log is
+D25/D26 runtime evidence only, not D27 evidence and not T11 FAT32 acceptance.
+Do not mark D27 or T11 accepted until the user's Fedora 45 run passes:
+  bash scripts/verify-d27.sh logs/qemu-YYYYMMDD-HHMMSS.log logs/debugcon-YYYYMMDD-HHMMSS.log
+
+APPLY / RUN
+-----------
+After preserving any existing R1 disk image:
+  bash scripts/mkdisk-data.sh
+  ./scripts/mkiso.sh
+  ./run-qemu.sh
+  bash scripts/verify-d27.sh logs/qemu-YYYYMMDD-HHMMSS.log logs/debugcon-YYYYMMDD-HHMMSS.log
+
+The archive's SHA256SUMS is intended to be checked from the repository root
+against the complete merged source tree:
+  sha256sum -c SHA256SUMS

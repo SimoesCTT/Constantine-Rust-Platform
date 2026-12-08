@@ -1,0 +1,9 @@
+[package]
+name = "constantine-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+constantine-types = { path = "../constantine-types" }
+libm = "0.2"

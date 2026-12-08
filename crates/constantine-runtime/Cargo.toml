@@ -1,0 +1,19 @@
+[package]
+name = "constantine-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+constantine-types = { path = "../constantine-types" }
+constantine-safety = { path = "../constantine-safety" }
+constantine-navigation = { path = "../constantine-navigation" }
+constantine-control = { path = "../constantine-control" }
+constantine-simulation = { path = "../constantine-simulation" }
+constantine-adapters = { path = "../constantine-adapters" }
+constantine-telemetry = { path = "../constantine-telemetry" }
+constantine-trajectory = { path = "../constantine-trajectory" }
+constantine-health = { path = "../constantine-health" }
+constantine-aera-bridge = { path = "../constantine-aera-bridge" }
+constantine-swarm-simulation = { path = "../constantine-swarm-simulation" }
+constantine-spatial = { path = "../constantine-spatial" }

@@ -1,0 +1,186 @@
+--- a/abi/src/lib.rs
++++ b/abi/src/lib.rs
+@@ -26,6 +26,12 @@
+     ReadInputEvents = 15,
+     /// Publish a broker-validated batch of complete input events to an IPC endpoint.
+     PublishInputBatch = 16,
++    /// Create an owner IPC endpoint capability (READ|WRITE|GRANT).
++    CreateIpcEndpoint = 17,
++    /// Delegate attenuated endpoint rights to a target process PID.
++    DelegateIpcEndpoint = 18,
++    /// Close an owner endpoint and revoke delegated descendants.
++    CloseIpcEndpoint = 19,
+ }
+ 
+ #[repr(i64)]
+@@ -237,6 +243,9 @@
+         assert_eq!(Syscall::DestroyGpuSurface as u64, 12);
+         assert_eq!(Syscall::SleepTicks as u64, 13);
+         assert_eq!(Syscall::RecvIpcWait as u64, 14);
++        assert_eq!(Syscall::CreateIpcEndpoint as u64, 17);
++        assert_eq!(Syscall::DelegateIpcEndpoint as u64, 18);
++        assert_eq!(Syscall::CloseIpcEndpoint as u64, 19);
+         assert_eq!(Syscall::ReadInputEvents as u64, 15);
+         assert_eq!(Syscall::PublishInputBatch as u64, 16);
+         assert_eq!(IpcType::Notify as u64, 1);
+@@ -406,7 +415,7 @@
+ ///
+ /// These functions must only be called from a user-mode process.
+ pub mod user_syscalls {
+-    use super::{CopperCommand, IpcMessage, IpcType, Syscall, SyscallResult};
++    use super::{CapRights, CopperCommand, IpcMessage, IpcType, Syscall, SyscallResult};
+ 
+     /// Invoke a one-argument syscall.
+     ///
+@@ -497,6 +506,64 @@
+         SyscallResult(result as i64)
+     }
+ 
++    /// Create a bidirectional IPC endpoint owned by the current process.
++    /// Returns the opaque capability handle or a negative Errno.
++    ///
++    /// # Safety
++    /// Invoke only from an Aera user process.
++    #[inline]
++    pub unsafe fn create_ipc_endpoint() -> SyscallResult {
++        let result: u64;
++        core::arch::asm!(
++            "int 0x80",
++            inlateout("rax") Syscall::CreateIpcEndpoint as u64 => result,
++            lateout("rcx") _,
++            lateout("r11") _,
++        );
++        SyscallResult(result as i64)
++    }
++
++    /// Delegate a subset of endpoint rights to `recipient_pid`. Kernel-side
++    /// attenuation is authoritative; rights may not exceed source capability.
++    /// Returns the recipient's opaque handle or a negative Errno.
++    ///
++    /// # Safety
++    /// Invoke only from an Aera user process holding GRANT on `endpoint`.
++    #[inline]
++    pub unsafe fn delegate_ipc_endpoint(
++        endpoint: u64, recipient_pid: u64, rights: CapRights,
++    ) -> SyscallResult {
++        let result: u64;
++        core::arch::asm!(
++            "int 0x80",
++            inlateout("rax") Syscall::DelegateIpcEndpoint as u64 => result,
++            in("rdi") endpoint,
++            in("rsi") recipient_pid,
++            in("rdx") rights.bits() as u64,
++            lateout("rcx") _,
++            lateout("r11") _,
++        );
++        SyscallResult(result as i64)
++    }
++
++    /// Close an endpoint. Only its creator can close it; delegated handles
++    /// become invalid through capability-tree revocation.
++    ///
++    /// # Safety
++    /// Invoke only from an Aera user process owning the endpoint.
++    #[inline]
++    pub unsafe fn close_ipc_endpoint(endpoint: u64) -> SyscallResult {
++        let result: u64;
++        core::arch::asm!(
++            "int 0x80",
++            inlateout("rax") Syscall::CloseIpcEndpoint as u64 => result,
++            in("rdi") endpoint,
++            lateout("rcx") _,
++            lateout("r11") _,
++        );
++        SyscallResult(result as i64)
++    }
++
+     /// Read up to `capacity` input records through a process-bound InputDevice capability.
+     /// Returns the number of records copied, or a negative Errno value.
+     ///
+--- a/kernel/src/syscall.rs
++++ b/kernel/src/syscall.rs
+@@ -408,6 +408,9 @@
+ const SYS_SEND_IPC: u64 = Syscall::SendIpc as u64;
+ const SYS_RECV_IPC: u64 = Syscall::RecvIpc as u64;
+ const SYS_RECV_IPC_WAIT: u64 = Syscall::RecvIpcWait as u64;
++const SYS_CREATE_IPC_ENDPOINT: u64 = Syscall::CreateIpcEndpoint as u64;
++const SYS_DELEGATE_IPC_ENDPOINT: u64 = Syscall::DelegateIpcEndpoint as u64;
++const SYS_CLOSE_IPC_ENDPOINT: u64 = Syscall::CloseIpcEndpoint as u64;
+ const SYS_READ_INPUT_EVENTS: u64 = Syscall::ReadInputEvents as u64;
+ const SYS_PUBLISH_INPUT_BATCH: u64 = Syscall::PublishInputBatch as u64;
+ const MAX_INPUT_BATCH: usize = 32;
+@@ -589,6 +592,46 @@
+         IpcError::QueueFull => Errno::WouldBlock,
+         IpcError::TableFull => Errno::OutOfMemory,
+         IpcError::LockFailure | IpcError::WaitQueueFull => Errno::WouldBlock,
++    }
++}
++
++/// Create a process-owned IPC endpoint and return its opaque capability handle.
++fn sys_create_ipc_endpoint() -> SyscallResult {
++    let owner_pid = match crate::process::current_pid() {
++        Ok(pid) => pid, Err(_) => return error(Errno::NoSuchProcess),
++    };
++    match crate::ipc::create(owner_pid) {
++        Ok(handle) => SyscallResult::success(handle as i64),
++        Err(ipc_error) => error(ipc_errno(ipc_error)),
++    }
++}
++
++/// Delegate endpoint rights to a target PID; the capability subsystem enforces
++/// GRANT and rights attenuation. Unknown rights bits are rejected at the ABI.
++fn sys_delegate_ipc_endpoint(endpoint: u64, recipient_pid: u64, rights_bits: u64) -> SyscallResult {
++    let delegator_pid = match crate::process::current_pid() {
++        Ok(pid) => pid, Err(_) => return error(Errno::NoSuchProcess),
++    };
++    if rights_bits > u32::MAX as u64 { return error(Errno::InvalidArgument); }
++    if !crate::process::is_live_pid(recipient_pid) { return error(Errno::NoSuchProcess); }
++    let rights = match abi::CapRights::from_bits(rights_bits as u32) {
++        Some(value) if !value.is_empty() => value,
++        _ => return error(Errno::InvalidArgument),
++    };
++    match crate::ipc::delegate(delegator_pid, endpoint, recipient_pid, rights) {
++        Ok(handle) => SyscallResult::success(handle as i64),
++        Err(ipc_error) => error(ipc_errno(ipc_error)),
++    }
++}
++
++/// Close the creator-owned endpoint and revoke all delegated descendants.
++fn sys_close_ipc_endpoint(endpoint: u64) -> SyscallResult {
++    let owner_pid = match crate::process::current_pid() {
++        Ok(pid) => pid, Err(_) => return error(Errno::NoSuchProcess),
++    };
++    match crate::ipc::close(owner_pid, endpoint) {
++        Ok(revoked_count) => SyscallResult::success(revoked_count as i64),
++        Err(ipc_error) => error(ipc_errno(ipc_error)),
+     }
+ }
+ 
+@@ -1340,6 +1383,9 @@
+         SYS_CREATE_GPU_SURFACE => sys_create_gpu_surface(args.arg0, args.arg1),
+         SYS_DESTROY_GPU_SURFACE => sys_destroy_gpu_surface(args.arg0),
+         SYS_SEND_IPC => sys_send_ipc(args.arg0, args.arg1, args.arg2, args.arg3),
++        SYS_CREATE_IPC_ENDPOINT => sys_create_ipc_endpoint(),
++        SYS_DELEGATE_IPC_ENDPOINT => sys_delegate_ipc_endpoint(args.arg0, args.arg1, args.arg2),
++        SYS_CLOSE_IPC_ENDPOINT => sys_close_ipc_endpoint(args.arg0),
+         SYS_RECV_IPC => sys_recv_ipc(args.arg0, args.arg1),
+         SYS_READ_INPUT_EVENTS => sys_read_input_events(args.arg0, args.arg1, args.arg2),
+         SYS_PUBLISH_INPUT_BATCH => sys_publish_input_batch(args.arg0, args.arg1, args.arg2),
+--- a/kernel/src/process.rs
++++ b/kernel/src/process.rs
+@@ -793,6 +793,15 @@
+ }
+ 
+ /// Return the PID of the process currently executing at CPL3.
++/// Validate that a target PID currently names a live process. Endpoint capability
++/// delegation uses this to avoid creating grants for nonexistent/recycled slots.
++pub(crate) fn is_live_pid(pid: u64) -> bool {
++    if pid == 0 { return false; }
++    with_process_manager(|manager| {
++        manager.get(pid).map(|process| process.state != ProcessState::Terminated).unwrap_or(false)
++    }).unwrap_or(false)
++}
++
+ pub(crate) fn current_pid() -> Result<u64, &'static str> {
+     let cpu_pid = crate::cpu::current_process_id();
+     with_process_manager(|manager| {
