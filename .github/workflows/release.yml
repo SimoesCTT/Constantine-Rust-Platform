@@ -1,0 +1,24 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --workspace --release --locked
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          find target/release -maxdepth 1 -type f -executable ! -name '*.d' ! -name '*.so' -exec cp {} dist/ \; || true
+          find target/release -maxdepth 1 -type f \( -name '*.a' -o -name '*.rlib' -o -name '*.so' \) -exec cp {} dist/ \; || true
+          cp README.md LICENSE dist/ 2>/dev/null || true
+          tar -czf "${{ github.event.repository.name }}-${{ github.ref_name }}-linux-x86_64.tar.gz" -C dist .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: "*.tar.gz"
+          generate_release_notes: true
