@@ -137,3 +137,23 @@ Added an adversarial test that injects a duplicated source sample against a six-
 ## ICP outlier-gating regression (0.9.4 development)
 
 A synthetic regression adds a far-away unmatched point to each scan and verifies that the existing maximum-correspondence-distance gate keeps these samples out of both standard and reciprocal ICP fits. The test checks the retained inlier count, convergence and residual. This is a regression test of the existing gate, not a new robust trimming algorithm; noise-rich real scans still require validation.
+
+## Install
+
+### Build from source
+
+```sh
+git clone https://github.com/SimoesCTT/Constantine-Rust-Platform.git
+cd Constantine-Rust-Platform
+cargo build --workspace --release --locked
+cargo test --workspace --locked
+```
+
+### Packages
+
+Author-published Linux packages (dnf/zypper repository) are being set up at
+<https://github.com/SimoesCTT/packages>. These are published by the author
+directly; Linux distributions (including Fedora/Copr and openSUSE) may not
+package or redistribute this software without prior written permission, per
+the licence in `LICENSE` (see `LICENSING.md` where present). Individual use
+is permitted under that licence.
