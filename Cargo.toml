@@ -47,7 +47,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.4"
 edition = "2024"
-license = "UNLICENSED"
+license-file = "LICENSE"
 authors = ["Constantine Project"]

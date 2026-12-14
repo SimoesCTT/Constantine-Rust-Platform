@@ -1,0 +1,20 @@
+name: Bug report
+description: Something in Constantine behaves incorrectly
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Crate/API, inputs, expected vs actual behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Smallest test or scenario that shows it.
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit

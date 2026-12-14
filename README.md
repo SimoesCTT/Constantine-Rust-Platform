@@ -1,6 +1,58 @@
-# Constantine Rust Robotics Platform 0.9.3-development
+# Constantine — a pure-Rust robotics platform
 
+![Constantine banner](assets/banner.svg)
 
+[![CI](https://github.com/SimoesCTT/Constantine-Rust-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/SimoesCTT/Constantine-Rust-Platform/actions/workflows/ci.yml)
+![Rust](https://img.shields.io/badge/Rust-no__std%20core-orange)
+![Version](https://img.shields.io/badge/version-0.9.4--development-blue)
+![Licence](https://img.shields.io/badge/licence-source--available-lightgrey)
+
+**Bounded, fail-closed robotics in pure Rust.** Constantine is a 20-crate,
+mostly `no_std` workspace: fixed-capacity LiDAR frames, voxel downsampling, a
+3D occupancy volume, dynamic-obstacle tracking, 6-DoF point-to-point ICP
+(including seeded and reciprocal variants), six-connected 3D A* path
+planning, a sensor heartbeat registry, CSV telemetry replay, and a
+fail-closed command router — plus bridge crates toward
+[AERA OS](https://github.com/SimoesCTT/aera).
+
+## Status — read this first
+
+Constantine is an **integrated software foundation, not production SLAM or
+autonomy**. There are no board-specific LiDAR/IMU/GNSS/wheel drivers, no
+actuator implementation, and no hardware-in-the-loop or field qualification.
+ICP here is a bounded local point-to-point optimizer: no loop closure, no
+tightly-coupled LiDAR-inertial odometry. Sensor adapters are contracts, not
+drivers.
+
+Verified 2026-12-14: `cargo test --workspace` — **189 tests passed, 0
+failed**; `cargo build --workspace --release` clean; source-manifest, static,
+package, test-inventory, and legacy-inventory checks pass.
+
+## Quick start
+
+```sh
+cargo test --workspace
+cargo build --workspace --release
+./scripts/verify.sh   # full verification sequence
+```
+
+## Licence
+
+Source-available under the [Constantine Source-Available Licence
+1.0](LICENSE): individuals may use, modify, and redistribute it, including on
+Linux. Linux distributions (including Fedora and Copr) may not package or
+redistribute Constantine or derivatives without prior written permission.
+See [LICENSING.md](LICENSING.md) for why. Legacy/reference/vendored material
+keeps its own terms.
+
+## More from SimoesCTT
+
+- [UniC](https://github.com/SimoesCTT/UniC) — pure-Rust compiler, seven back ends
+- [ferrilint](https://github.com/SimoesCTT/ferrilint) — RPM/spec/CPIO/ELF security auditor
+- [AERA OS](https://github.com/SimoesCTT/aera) — bare-metal Rust operating system
+- [ferrifirm](https://github.com/SimoesCTT/ferrifirm) — bare-metal x86-64 Rust firmware
+
+---
 ## 0.9.0 integrated autonomy release
 
 The 0.9.0 workspace consolidates the 0.5–0.9 roadmap into one integrated,
@@ -37,7 +89,7 @@ All spatial buffers are statically bounded by caller-selected capacities. The ne
 
 This is an integrated software foundation, not a completed production SLAM or autonomous vehicle product. The legacy centroid matcher estimates translation only and assumes ordered point correspondences. The added ICP estimates a rigid 6-DoF transform with nearest-neighbour pairs and point-to-point residuals; it is a local optimizer, not point-to-plane ICP, tightly coupled LiDAR-inertial SLAM, or loop closure. The inertial predictor requires acceleration already rotated into the world frame. Sensor traits are interfaces, not physical device drivers. The occupancy volume and obstacle tracker are bounded local representations, not a persistent global semantic map. Simulation verification does not establish hardware timing, sensor calibration, actuator safety certification, or field performance.
 
-Run `CARGO_TARGET_DIR=/tmp/constantine-050-target ./scripts/verify.sh` on the openSUSE Rust development environment. The release is not marked runtime-verified until the complete Cargo tests, release build, nested AERA checks, deterministic scenario suite and telemetry stress suite pass there.
+Run `./scripts/verify.sh` for the full verification sequence (manifest, inventories, tests, release build, deterministic scenarios, telemetry replay/stress). Host workspace tests and release build verified 2026-12-14 (189 tests passed); hardware-in-the-loop and field qualification remain outstanding.
 
 
 ## 6-DoF point-to-point ICP addition (development increment)
@@ -51,9 +103,7 @@ deterministic with fixed-capacity pair buffers. ICP remains a local optimizer
 requiring initial overlap and non-degenerate geometry.
 
 Two regression tests were authored for a synthetic small rigid transform and
-invalid/insufficient input. **Cargo execution has not been verified in this
-environment; run the spatial crate tests and full workspace verification on the
-openSUSE development host before treating this increment as build-verified.**
+invalid/insufficient input. Verified 2026-12-14 as part of the full workspace run (189 tests passed).
 
 
 ## Seeded 6-DoF ICP pose prior (development increment)
@@ -72,12 +122,16 @@ GNSS and wheel odometry. It rejects non-monotonic timestamps independently per
 sensor and computes freshness using a shared monotonic clock value. The runtime
 CSV replay command validates chronological telemetry and prints summary counts
 by default. Use `replay-csv <path> --verbose` for frame-by-frame diagnostics.
-This increment is source-prepared and still requires Cargo verification on the
-openSUSE host; it does not connect physical sensors or actuators.
-\n\n## Reciprocal ICP increment (0.9.2 development)\n\nThe spatial matcher now exposes opt-in reciprocal nearest-neighbor APIs, both identity-initialized and seeded by a caller-provided pose prior. A candidate correspondence is retained only when the reference-side nearest transformed source is the same source point, limiting many-to-one matches. Existing `match_scan_icp` and `match_scan_icp_seeded` behavior and signatures remain unchanged. This is still bounded point-to-point local registration; runtime verification is pending on the user's host.\n
+Verified 2026-12-14 in the full workspace run; it does not connect physical sensors or actuators.
+
+
+## Reciprocal ICP increment (0.9.2 development)
+
+The spatial matcher now exposes opt-in reciprocal nearest-neighbor APIs, both identity-initialized and seeded by a caller-provided pose prior. A candidate correspondence is retained only when the reference-side nearest transformed source is the same source point, limiting many-to-one matches. Existing `match_scan_icp` and `match_scan_icp_seeded` behavior and signatures remain unchanged. This is still bounded point-to-point local registration; verified 2026-12-14 in the full workspace run.
+
 ## Reciprocal ICP regression increment (0.9.3 development)
 
-Added an adversarial test that injects a duplicated source sample against a six-point reference and verifies reciprocal matching discards the many-to-one pair while the original nearest-neighbor path is preserved. This is regression coverage, not a claim of robust ICP under arbitrary outliers. Host validation remains pending.
+Added an adversarial test that injects a duplicated source sample against a six-point reference and verifies reciprocal matching discards the many-to-one pair while the original nearest-neighbor path is preserved. This is regression coverage, not a claim of robust ICP under arbitrary outliers. Verified 2026-12-14 in the full workspace run.
 
 
 ## ICP outlier-gating regression (0.9.4 development)

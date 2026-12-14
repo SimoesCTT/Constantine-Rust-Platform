@@ -1,3 +1,24 @@
+# Changelog
+
+## 0.9.4-development — licence switch, verification, presentation
+
+- Relicensed from the private all-rights-reserved notice to the Constantine
+  Source-Available Licence 1.0 (individuals may use/modify/redistribute,
+  including on Linux; Linux distributions including Fedora/Copr need prior
+  written permission). See `LICENSING.md`. Legacy/reference/vendored material
+  keeps its own terms.
+- Unified versioning at 0.9.4-development (workspace crates now all inherit
+  the workspace version; README/VERSION/workspace agree).
+- Verified on host 2026-12-14: `cargo test --workspace` 189 passed, 0 failed;
+  `cargo build --workspace --release` clean; manifest/static/package/
+  test-inventory/legacy-inventory checks pass. Earlier "verification pending"
+  notes are superseded by this run; HIL/field qualification remain outstanding.
+- README rewritten with accurate status/qualification boundary, banner,
+  badges, and cross-links; literal escape sequences fixed.
+- Added CONTRIBUTING.md, SECURITY.md, issue templates, and assets/banner.svg.
+- Removed a stray terminal-output file (`tatus -sb`) that was committed by
+  accident.
+
 ## 0.9.4-development — ICP distant-outlier regression
 
 - Added a synthetic scan regression containing a distant unmatched source point and a distant unmatched reference point.

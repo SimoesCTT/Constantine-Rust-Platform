@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#07111f"/><stop offset="0.55" stop-color="#0b2440"/><stop offset="1" stop-color="#123f5d"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="320" fill="url(#bg)"/>
+  <g fill="none" stroke="#37d5ff" stroke-opacity="0.35">
+    <circle cx="1080" cy="160" r="60"/><circle cx="1080" cy="160" r="110"/><circle cx="1080" cy="160" r="160"/>
+    <path d="M1080 160 L1190 70" stroke="#8b7cff" stroke-width="3"/>
+  </g>
+  <g fill="#37d5ff"><circle cx="1030" cy="110" r="4"/><circle cx="1130" cy="200" r="4"/><circle cx="1000" cy="210" r="4"/><circle cx="1160" cy="120" r="4"/></g>
+  <text x="64" y="140" font-family="DejaVu Sans, sans-serif" font-size="72" font-weight="bold" fill="#ffffff">Constantine</text>
+  <text x="66" y="195" font-family="DejaVu Sans, sans-serif" font-size="30" fill="#bfe9ff">A pure-Rust robotics platform. Fail-closed by design.</text>
+  <text x="66" y="245" font-family="DejaVu Sans, sans-serif" font-size="24" fill="#8b7cff">LiDAR · 3D occupancy · ICP · A* planning · no_std core</text>
+</svg>

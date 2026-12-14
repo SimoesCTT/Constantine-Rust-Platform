@@ -1,0 +1,15 @@
+name: Feature request
+description: Suggest a capability for Constantine
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What should Constantine do?
+      description: Note bounded/no_std and fail-closed constraints.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why?

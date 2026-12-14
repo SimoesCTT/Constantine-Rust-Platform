@@ -1,12 +1,77 @@
-CONSTANTINE PROJECT LICENSE NOTICE
+Constantine Source-Available Licence 1.0
 
-The original Rust source code authored for the Constantine workspace in this
-package is provided for the project owner's private use. All rights are
-reserved unless the project owner grants permission in writing. No license is
-granted here for redistribution, sublicensing, or commercial use.
+Copyright (c) 2026 Americo Simoes
 
-The archives and excerpts under legacy-source/, reference-scripts/, and
-reference-aera/ originate from separate projects and remain subject to their
-respective copyright notices and license terms. This notice does not supersede
-or relicense those materials. Consult docs/SOURCE_AND_LICENSE_REVIEW.md before
-redistribution or derivative use.
+This is a source-available licence. It is not an open-source licence
+because it contains the Linux-distribution restriction in section 3.
+
+1. Definitions
+
+"Software" means Constantine, the Constantine Rust Robotics Platform,
+including its workspace crates, source code, and documentation distributed
+under this licence. It does not include the legacy, reference, or vendored
+material described in section 5.
+
+"Linux Distribution" means an operating-system distribution based on the
+Linux kernel, including its official and community repositories, package
+archives, package managers, application stores, installation media, system
+images, spins, editions, derivatives, and projects acting on its behalf.
+Examples include Fedora, Debian, Ubuntu, Arch Linux, openSUSE, Gentoo, NixOS,
+Alpine Linux, and every other Linux distribution. Copr, as a Fedora package
+build and distribution service, is expressly included.
+
+2. Permission
+
+Subject to section 3, permission is granted, free of charge, to any person
+obtaining a copy of the Software to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, provided that the
+copyright notice above and this licence are included in all copies or
+substantial portions of the Software.
+
+3. Linux-distribution restriction
+
+No permission is granted to include, package, bundle, distribute, offer, or
+otherwise make the Software, or a derivative work based on the Software,
+available as part of, through, or for a Linux Distribution without the prior
+written permission of the copyright holder.
+
+This restriction applies whether the Software is supplied in source or binary
+form and whether it is offered without charge or for payment.
+
+For clarity, this licence does not prohibit an individual from downloading,
+building, or using the Software on a Linux system for their own purposes. It
+prohibits Linux Distributions from packaging or redistributing Constantine
+or derivative works based on it.
+
+4. Programs and generated output
+
+This licence applies to Constantine itself. It does not impose restrictions
+on independent programs merely because they use Constantine libraries, run on
+a system built with Constantine, or were produced using Constantine tools.
+Such programs and their output remain subject to their own licences.
+
+5. Third-party and legacy components
+
+This licence does not change the licence of any third-party component
+included with or used by the Software. The archives and excerpts under
+legacy-source/, reference-scripts/, reference-aera/, patches/, and vendor/
+originate from separate projects and remain subject to their respective
+copyright notices and licence terms. This licence does not supersede or
+relicense those materials.
+
+6. Termination
+
+Permission under this licence terminates automatically if the recipient
+violates section 3. Termination does not affect rights already granted to
+persons who received the Software from that recipient in compliance with this
+licence.
+
+7. Disclaimer
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
