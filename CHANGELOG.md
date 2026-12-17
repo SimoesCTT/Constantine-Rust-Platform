@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.4-development — loop-closure detection
+
+- Added `constantine-spatial::KeyframeStore`: fixed-capacity, fail-closed
+  keyframe scan store with monotonic ids/timestamps and pose validation
+  (full store errors; no silent eviction).
+- Added `detect_loop_closure`: temporal-exclusion, estimated-pose-distance,
+  and reciprocal seeded-ICP verification gates, with convergence, inlier
+  ratio, and correction-magnitude acceptance checks; lowest-RMS verified
+  candidate wins and the measured current-to-keyframe relative pose is
+  reported. Detection plus relative-pose measurement only — no pose-graph
+  optimization, map merging, place-recognition descriptor, or global SLAM.
+- Five new tests (revisit detection with correction recovery, temporal
+  exclusion, dissimilar-scan rejection, pose-distance gate, bounded-store
+  validation). Verified 2026-12-17: `cargo test --workspace` 194 passed,
+  0 failed; `cargo build --workspace --release` clean. HIL/field
+  qualification remain outstanding.
+
 ## 0.9.4-development — licence switch, verification, presentation
 
 - Relicensed from the private all-rights-reserved notice to the Constantine

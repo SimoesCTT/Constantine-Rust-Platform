@@ -18,10 +18,10 @@
 | `constantine-runtime` | 10 |
 | `constantine-safety` | 13 |
 | `constantine-simulation` | 5 |
-| `constantine-spatial` | 18 |
+| `constantine-spatial` | 23 |
 | `constantine-swarm` | 4 |
 | `constantine-swarm-simulation` | 5 |
 | `constantine-telemetry` | 6 |
 | `constantine-trajectory` | 7 |
 | `constantine-types` | 3 |
-| **Total** | **189** |
+| **Total** | **194** |

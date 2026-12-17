@@ -20,11 +20,13 @@ fail-closed command router — plus bridge crates toward
 Constantine is an **integrated software foundation, not production SLAM or
 autonomy**. There are no board-specific LiDAR/IMU/GNSS/wheel drivers, no
 actuator implementation, and no hardware-in-the-loop or field qualification.
-ICP here is a bounded local point-to-point optimizer: no loop closure, no
+ICP here is a bounded local point-to-point optimizer. Loop-closure
+*detection* against a bounded keyframe store is implemented (see below),
+but there is no pose-graph optimization, map merging, or
 tightly-coupled LiDAR-inertial odometry. Sensor adapters are contracts, not
 drivers.
 
-Verified 2026-12-14: `cargo test --workspace` — **189 tests passed, 0
+Verified 2026-12-17: `cargo test --workspace` — **194 tests passed, 0
 failed**; `cargo build --workspace --release` clean; source-manifest, static,
 package, test-inventory, and legacy-inventory checks pass.
 
@@ -137,6 +139,27 @@ Added an adversarial test that injects a duplicated source sample against a six-
 ## ICP outlier-gating regression (0.9.4 development)
 
 A synthetic regression adds a far-away unmatched point to each scan and verifies that the existing maximum-correspondence-distance gate keeps these samples out of both standard and reciprocal ICP fits. The test checks the retained inlier count, convergence and residual. This is a regression test of the existing gate, not a new robust trimming algorithm; noise-rich real scans still require validation.
+
+## Loop-closure detection (0.9.4 development)
+
+`constantine-spatial::KeyframeStore` is a fixed-capacity, fail-closed store
+of keyframe scans with their estimated poses (monotonic ids and timestamps;
+a full store errors instead of silently evicting). `detect_loop_closure`
+checks a current scan against stored keyframes behind three gates —
+temporal exclusion (minimum keyframe-index gap, so recent scans never
+self-close), estimated-pose distance, and verification by reciprocal seeded
+ICP seeded from the relative estimated pose. A closure is reported only
+when registration converges, explains at least the configured fraction of
+the current scan, and its correction stays within the pose-uncertainty
+bound; among verified candidates the lowest RMS residual wins. The result
+carries the measured current-to-keyframe relative pose for a pose-graph
+layer above this crate. This is detection plus a relative-pose measurement:
+no pose-graph optimization, map merging, place-recognition descriptor, or
+global SLAM is claimed, and candidates outside the pose-distance gate are
+never verified. Verified 2026-12-17 in the full workspace run (194 tests
+passed), including revisit detection with correction recovery, temporal
+exclusion, dissimilar-scan rejection, pose-distance gating, and bounded
+store validation.
 
 ## Install
 

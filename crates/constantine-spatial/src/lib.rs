@@ -1075,6 +1075,254 @@ pub fn match_scan_icp_reciprocal_seeded<const R: usize, const S: usize>(
     match_scan_icp_seeded_impl(reference, source, config, initial_guess, true)
 }
 
+/// Loop-closure detection gates. A candidate keyframe must be old enough
+/// (temporal exclusion, so a vehicle never "closes" against its own recent
+/// scans), near enough in estimated pose to be a plausible revisit, and the
+/// verifying registration must explain enough of the current scan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoopClosureConfig {
+    /// Minimum keyframe-index gap between the current scan and a candidate.
+    pub min_keyframe_separation: usize,
+    /// Maximum estimated-pose distance (m) for a candidate, and also the
+    /// maximum accepted correction translation (m): a registration that has
+    /// to move the scan further than the pose uncertainty is not trusted.
+    pub max_candidate_distance_m: f32,
+    /// Minimum fraction of current-scan points in accepted correspondences.
+    pub min_inlier_ratio: f32,
+    /// Registration settings used to verify each candidate.
+    pub icp: IcpConfig,
+}
+
+impl Default for LoopClosureConfig {
+    fn default() -> Self {
+        Self {
+            min_keyframe_separation: 10,
+            max_candidate_distance_m: 5.0,
+            min_inlier_ratio: 0.5,
+            icp: IcpConfig::default(),
+        }
+    }
+}
+
+/// A verified loop closure: the current scan re-observes `keyframe_id`.
+/// `current_to_keyframe` maps current sensor-frame points into the keyframe
+/// sensor frame; composing it with the keyframe pose gives a drift-corrected
+/// current pose estimate for a pose-graph layer above this crate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoopClosure {
+    pub keyframe_id: u64,
+    pub current_id: u64,
+    pub current_to_keyframe: Pose3,
+    pub rms_residual_m: f32,
+    pub correspondences: usize,
+    pub inlier_ratio: f32,
+    pub estimated_pose_distance_m: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Keyframe<const P: usize> {
+    id: u64,
+    pose: Pose3,
+    cloud: PointCloud<P>,
+}
+
+fn validate_pose(pose: Pose3) -> Result<(), SpatialError> {
+    let norm_squared = pose.orientation.norm_squared();
+    if !pose.position_m.is_finite()
+        || !pose.orientation.is_finite()
+        || !norm_squared.is_finite()
+        || (norm_squared - 1.0).abs() > 1.0e-3
+    {
+        return Err(SpatialError::InvalidConfiguration);
+    }
+    Ok(())
+}
+
+/// Fixed-capacity keyframe store for loop-closure detection. Storage is
+/// caller-bounded and fail-closed: inserting into a full store is an error,
+/// never a silent eviction, so a caller decides its own retention policy.
+/// Keyframe ids are assigned monotonically from 0 in insertion order, and
+/// scan timestamps must be strictly increasing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyframeStore<const K: usize, const P: usize> {
+    entries: [Option<Keyframe<P>>; K],
+    len: usize,
+    next_id: u64,
+}
+
+impl<const K: usize, const P: usize> KeyframeStore<K, P> {
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; K],
+            len: 0,
+            next_id: 0,
+        }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Id the next inserted (or currently queried) scan will carry.
+    pub const fn next_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Store a keyframe scan with its estimated world pose. Returns the
+    /// assigned keyframe id.
+    pub fn insert(
+        &mut self,
+        pose: Pose3,
+        cloud: PointCloud<P>,
+    ) -> Result<u64, SpatialError> {
+        validate_pose(pose)?;
+        if cloud.is_empty() {
+            return Err(SpatialError::InsufficientPoints);
+        }
+        if self.len > 0 {
+            if let Some(previous) = self.entries[self.len - 1] {
+                if cloud.timestamp().0 <= previous.cloud.timestamp().0 {
+                    return Err(SpatialError::NonMonotonicTimestamp);
+                }
+            }
+        }
+        if self.len == K {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        let id = self.next_id;
+        self.entries[self.len] = Some(Keyframe { id, pose, cloud });
+        self.len += 1;
+        self.next_id += 1;
+        Ok(id)
+    }
+
+    /// Check whether the current scan closes a loop against a stored
+    /// keyframe. Candidates passing the temporal-exclusion and pose-distance
+    /// gates are verified with reciprocal seeded ICP, seeded from the
+    /// relative estimated pose; a closure is reported only when the
+    /// registration converges, explains at least `min_inlier_ratio` of the
+    /// current scan, and its correction stays within the pose-uncertainty
+    /// bound. Among verified candidates the lowest RMS residual wins
+    /// (ties keep the older keyframe). `Ok(None)` means no candidate
+    /// verified; it is not evidence that the vehicle has not revisited a
+    /// place outside the configured gates.
+    ///
+    /// This is detection plus a relative-pose measurement only: there is no
+    /// pose-graph optimization, map merging, or global SLAM here.
+    pub fn detect_loop_closure(
+        &self,
+        current_pose: Pose3,
+        current_cloud: &PointCloud<P>,
+        config: LoopClosureConfig,
+    ) -> Result<Option<LoopClosure>, SpatialError> {
+        if config.min_keyframe_separation == 0
+            || !config.max_candidate_distance_m.is_finite()
+            || config.max_candidate_distance_m <= 0.0
+            || !config.min_inlier_ratio.is_finite()
+            || config.min_inlier_ratio <= 0.0
+            || config.min_inlier_ratio > 1.0
+            || config.icp.min_correspondences < 3
+            || config.icp.max_iterations == 0
+            || !config.icp.max_correspondence_distance_m.is_finite()
+            || config.icp.max_correspondence_distance_m <= 0.0
+            || !config.icp.transform_tolerance.is_finite()
+            || config.icp.transform_tolerance <= 0.0
+            || !config.icp.max_rms_residual_m.is_finite()
+            || config.icp.max_rms_residual_m < 0.0
+        {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        validate_pose(current_pose)?;
+        if current_cloud.len() < config.icp.min_correspondences {
+            return Err(SpatialError::InsufficientPoints);
+        }
+        if self.len > 0 {
+            if let Some(latest) = self.entries[self.len - 1] {
+                if current_cloud.timestamp().0 <= latest.cloud.timestamp().0 {
+                    return Err(SpatialError::NonMonotonicTimestamp);
+                }
+            }
+        }
+
+        let current_id = self.next_id;
+        let mut best: Option<LoopClosure> = None;
+        for entry in self.entries[..self.len].iter() {
+            let keyframe = match entry {
+                Some(keyframe) => keyframe,
+                None => continue,
+            };
+            if current_id - keyframe.id < config.min_keyframe_separation as u64 {
+                continue;
+            }
+            let pose_delta = vec_sub(current_pose.position_m, keyframe.pose.position_m);
+            let pose_distance = vec_norm(pose_delta);
+            if !pose_distance.is_finite() || pose_distance > config.max_candidate_distance_m {
+                continue;
+            }
+            // Seed: relative estimated pose, mapping current sensor points
+            // into the keyframe sensor frame.
+            let inverse_keyframe_rotation = Quaternion {
+                x: -keyframe.pose.orientation.x,
+                y: -keyframe.pose.orientation.y,
+                z: -keyframe.pose.orientation.z,
+                w: keyframe.pose.orientation.w,
+            };
+            let seed = Pose3 {
+                position_m: quaternion_rotate(inverse_keyframe_rotation, pose_delta),
+                orientation: quaternion_normalized(quaternion_multiply(
+                    inverse_keyframe_rotation,
+                    current_pose.orientation,
+                ))
+                .ok_or(SpatialError::InvalidConfiguration)?,
+            };
+            let result = match match_scan_icp_reciprocal_seeded(
+                &keyframe.cloud,
+                current_cloud,
+                config.icp,
+                seed,
+            ) {
+                Ok(result) => result,
+                Err(_) => continue,
+            };
+            let inlier_ratio =
+                result.correspondences as f32 / current_cloud.len() as f32;
+            if !result.converged
+                || inlier_ratio < config.min_inlier_ratio
+                || vec_norm(result.source_to_reference.position_m)
+                    > config.max_candidate_distance_m
+            {
+                continue;
+            }
+            let closure = LoopClosure {
+                keyframe_id: keyframe.id,
+                current_id,
+                current_to_keyframe: result.source_to_reference,
+                rms_residual_m: result.rms_residual_m,
+                correspondences: result.correspondences,
+                inlier_ratio,
+                estimated_pose_distance_m: pose_distance,
+            };
+            if best
+                .map(|previous| closure.rms_residual_m < previous.rms_residual_m)
+                .unwrap_or(true)
+            {
+                best = Some(closure);
+            }
+        }
+        Ok(best)
+    }
+}
+
+impl<const K: usize, const P: usize> Default for KeyframeStore<K, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn match_scan_icp_seeded_impl<const R: usize, const S: usize>(
     reference: &PointCloud<R>,
     source: &PointCloud<S>,
@@ -1978,5 +2226,181 @@ mod tests {
             ),
             Err(SpatialError::InsufficientPoints)
         );
+    }
+
+    fn asymmetric_cloud(
+        timestamp: u64,
+        shift: Vec3,
+        scale: f32,
+    ) -> PointCloud<12> {
+        let base = [
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.1),
+            (0.0, 1.2, 0.2),
+            (0.2, 0.1, 1.1),
+            (1.3, 0.8, 0.4),
+            (0.4, 1.5, 1.0),
+            (1.8, 0.2, 1.3),
+            (0.7, 1.1, 1.7),
+            (2.0, 1.4, 0.2),
+            (1.2, 2.1, 1.4),
+            (2.2, 0.7, 2.0),
+            (0.3, 2.3, 0.8),
+        ];
+        let mut cloud = PointCloud::<12>::new(TimestampNs(timestamp));
+        for (x, y, z) in base {
+            cloud
+                .push(point(
+                    x * scale + shift.x,
+                    y * scale + shift.y,
+                    z * scale + shift.z,
+                ))
+                .unwrap();
+        }
+        cloud
+    }
+
+    fn pose_at(x: f32, y: f32, z: f32) -> Pose3 {
+        Pose3 {
+            position_m: Vec3::new(x, y, z),
+            orientation: Quaternion::IDENTITY,
+        }
+    }
+
+    fn loop_config() -> LoopClosureConfig {
+        LoopClosureConfig {
+            min_keyframe_separation: 3,
+            max_candidate_distance_m: 5.0,
+            min_inlier_ratio: 0.5,
+            icp: IcpConfig {
+                max_correspondence_distance_m: 0.8,
+                min_correspondences: 8,
+                max_iterations: 40,
+                transform_tolerance: 1.0e-5,
+                max_rms_residual_m: 0.15,
+            },
+        }
+    }
+
+    fn revisited_store() -> KeyframeStore<8, 12> {
+        let mut store = KeyframeStore::<8, 12>::new();
+        store
+            .insert(pose_at(0.0, 0.0, 0.0), asymmetric_cloud(10, Vec3::ZERO, 1.0))
+            .unwrap();
+        for (i, x) in [20.0_f32, 40.0, 60.0].iter().enumerate() {
+            store
+                .insert(
+                    pose_at(*x, 0.0, 0.0),
+                    asymmetric_cloud(20 + 10 * i as u64, Vec3::new(3.0, 0.0, 0.0), 1.5),
+                )
+                .unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn loop_closure_detects_revisit_and_measures_correction() {
+        let store = revisited_store();
+        // Back near the first keyframe with a drifted pose estimate; the
+        // scan is the keyframe geometry shifted by (0.2, -0.1, 0.05), so
+        // the measured correction must be approximately its negation.
+        let current = asymmetric_cloud(50, Vec3::new(0.2, -0.1, 0.05), 1.0);
+        let closure = store
+            .detect_loop_closure(pose_at(0.1, 0.0, 0.0), &current, loop_config())
+            .unwrap()
+            .expect("revisit must close against keyframe 0");
+        assert_eq!(closure.keyframe_id, 0);
+        assert_eq!(closure.current_id, 4);
+        assert!(closure.rms_residual_m < 0.02, "rms {}", closure.rms_residual_m);
+        assert!(closure.inlier_ratio > 0.9);
+        assert!((closure.current_to_keyframe.position_m.x + 0.2).abs() < 0.03);
+        assert!((closure.current_to_keyframe.position_m.y - 0.1).abs() < 0.03);
+        assert!((closure.current_to_keyframe.position_m.z + 0.05).abs() < 0.03);
+    }
+
+    #[test]
+    fn loop_closure_temporal_exclusion_blocks_recent_keyframes() {
+        let store = revisited_store();
+        let current = asymmetric_cloud(50, Vec3::new(0.2, -0.1, 0.05), 1.0);
+        let config = LoopClosureConfig {
+            min_keyframe_separation: 10,
+            ..loop_config()
+        };
+        assert_eq!(
+            store.detect_loop_closure(pose_at(0.1, 0.0, 0.0), &current, config),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn loop_closure_rejects_dissimilar_scan_at_same_place() {
+        let store = revisited_store();
+        // Same estimated place, unrelated geometry: verification must fail
+        // rather than report a false closure.
+        let current = asymmetric_cloud(50, Vec3::new(10.0, 10.0, 10.0), 3.0);
+        assert_eq!(
+            store.detect_loop_closure(pose_at(0.1, 0.0, 0.0), &current, loop_config()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn loop_closure_pose_distance_gate_blocks_far_candidates() {
+        let store = revisited_store();
+        // Identical geometry, but the estimated pose is nowhere near any
+        // keyframe, so no candidate is even verified.
+        let current = asymmetric_cloud(50, Vec3::new(0.2, -0.1, 0.05), 1.0);
+        assert_eq!(
+            store.detect_loop_closure(pose_at(100.0, 0.0, 0.0), &current, loop_config()),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn keyframe_store_is_bounded_and_validates_input() {
+        let mut store = KeyframeStore::<2, 12>::new();
+        assert_eq!(
+            store.insert(pose_at(0.0, 0.0, 0.0), asymmetric_cloud(10, Vec3::ZERO, 1.0)),
+            Ok(0)
+        );
+        assert_eq!(
+            store.insert(pose_at(1.0, 0.0, 0.0), asymmetric_cloud(10, Vec3::ZERO, 1.0)),
+            Err(SpatialError::NonMonotonicTimestamp)
+        );
+        assert_eq!(
+            store.insert(pose_at(1.0, 0.0, 0.0), asymmetric_cloud(20, Vec3::ZERO, 1.0)),
+            Ok(1)
+        );
+        assert_eq!(
+            store.insert(pose_at(2.0, 0.0, 0.0), asymmetric_cloud(30, Vec3::ZERO, 1.0)),
+            Err(SpatialError::CapacityExceeded)
+        );
+
+        let mut fresh = KeyframeStore::<2, 12>::new();
+        assert_eq!(
+            fresh.insert(
+                pose_at(f32::NAN, 0.0, 0.0),
+                asymmetric_cloud(10, Vec3::ZERO, 1.0)
+            ),
+            Err(SpatialError::InvalidConfiguration)
+        );
+        let unnormalized = Pose3 {
+            position_m: Vec3::ZERO,
+            orientation: Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                w: 2.0,
+            },
+        };
+        assert_eq!(
+            fresh.insert(unnormalized, asymmetric_cloud(10, Vec3::ZERO, 1.0)),
+            Err(SpatialError::InvalidConfiguration)
+        );
+        assert_eq!(
+            fresh.insert(pose_at(0.0, 0.0, 0.0), PointCloud::<12>::new(TimestampNs(10))),
+            Err(SpatialError::InsufficientPoints)
+        );
+        assert!(fresh.is_empty());
     }
 }
