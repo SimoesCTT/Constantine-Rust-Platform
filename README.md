@@ -1,5 +1,11 @@
 # Constantine — a pure-Rust robotics platform
 
+
+<!-- payhip-funnel -->
+> **▶ Get Linux Constantine ready to use:** [Buy on Payhip — instant download](https://payhip.com/b/A96nj?utm_source=github&utm_medium=readme&utm_campaign=Constantine-Rust-Platform) · Support: amexsimoes@gmail.com
+> Prefer building from source? This repo has you covered — see the install/build docs below.
+<!-- /payhip-funnel -->
+
 ![Constantine banner](assets/banner.svg)
 
 [![CI](https://github.com/SimoesCTT/Constantine-Rust-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/SimoesCTT/Constantine-Rust-Platform/actions/workflows/ci.yml)
