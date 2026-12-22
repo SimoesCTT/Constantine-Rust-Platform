@@ -1211,8 +1211,10 @@ impl<const K: usize, const P: usize> KeyframeStore<K, P> {
     /// verified; it is not evidence that the vehicle has not revisited a
     /// place outside the configured gates.
     ///
-    /// This is detection plus a relative-pose measurement only: there is no
-    /// pose-graph optimization, map merging, or global SLAM here.
+    /// This is detection plus a relative-pose measurement only: feed the
+    /// result to [`PoseGraph::add_loop_closure_edge`] to distribute the
+    /// correction across keyframe poses. There is no map merging or
+    /// global SLAM here.
     pub fn detect_loop_closure(
         &self,
         current_pose: Pose3,
@@ -1318,6 +1320,435 @@ impl<const K: usize, const P: usize> KeyframeStore<K, P> {
 }
 
 impl<const K: usize, const P: usize> Default for KeyframeStore<K, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn pose_compose(a: Pose3, b: Pose3) -> Pose3 {
+    Pose3 {
+        position_m: vec_add(a.position_m, quaternion_rotate(a.orientation, b.position_m)),
+        orientation: quaternion_normalized(quaternion_multiply(a.orientation, b.orientation))
+            .unwrap_or(a.orientation),
+    }
+}
+
+fn pose_inverse(pose: Pose3) -> Pose3 {
+    let inverse_orientation = Quaternion {
+        x: -pose.orientation.x,
+        y: -pose.orientation.y,
+        z: -pose.orientation.z,
+        w: pose.orientation.w,
+    };
+    Pose3 {
+        position_m: vec_scale(
+            quaternion_rotate(inverse_orientation, pose.position_m),
+            -1.0,
+        ),
+        orientation: inverse_orientation,
+    }
+}
+
+/// Smallest rotation angle (radians) between two orientations.
+fn orientation_angle_between(a: Quaternion, b: Quaternion) -> f32 {
+    let relative = quaternion_multiply(
+        Quaternion {
+            x: -a.x,
+            y: -a.y,
+            z: -a.z,
+            w: a.w,
+        },
+        b,
+    );
+    2.0 * libm::acosf(relative.w.abs().min(1.0))
+}
+
+/// Move `from` a fraction `alpha` of the way toward `to`: linear in
+/// position, normalized-linear (nlerp, sign-aligned) in orientation. Exact
+/// for the small corrections pose-graph relaxation makes; it is not a
+/// constant-angular-velocity slerp for large rotations.
+fn pose_lerp(from: Pose3, to: Pose3, alpha: f32) -> Pose3 {
+    let sign = if from.orientation.x * to.orientation.x
+        + from.orientation.y * to.orientation.y
+        + from.orientation.z * to.orientation.z
+        + from.orientation.w * to.orientation.w
+        < 0.0
+    {
+        -1.0
+    } else {
+        1.0
+    };
+    let blended = Quaternion {
+        x: from.orientation.x + alpha * (sign * to.orientation.x - from.orientation.x),
+        y: from.orientation.y + alpha * (sign * to.orientation.y - from.orientation.y),
+        z: from.orientation.z + alpha * (sign * to.orientation.z - from.orientation.z),
+        w: from.orientation.w + alpha * (sign * to.orientation.w - from.orientation.w),
+    };
+    Pose3 {
+        position_m: vec_add(
+            from.position_m,
+            vec_scale(vec_sub(to.position_m, from.position_m), alpha),
+        ),
+        orientation: quaternion_normalized(blended).unwrap_or(from.orientation),
+    }
+}
+
+/// One relative-pose constraint: `relative` is the measured pose of node
+/// `to` expressed in node `from`'s frame, i.e. `T_from^-1 * T_to`.
+/// `weight` is a normalized confidence in `(0, 1]`, used relative to the
+/// other edges incident on a node: 1.0 is a fully trusted measurement
+/// (typical odometry), lower values pull less against competing edges (a
+/// loop closure verified by ICP might use its inlier ratio).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseGraphEdge {
+    pub from: usize,
+    pub to: usize,
+    pub relative: Pose3,
+    pub weight: f32,
+}
+
+/// Pose-graph relaxation settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseGraphConfig {
+    pub max_iterations: usize,
+    /// Fraction of the way each node moves toward the weighted average of
+    /// the poses its incident edges imply, per sweep, in `(0, 1]`.
+    pub step: f32,
+    /// Convergence threshold applied to both the largest position
+    /// correction (m) and the largest orientation correction (rad) in a
+    /// sweep.
+    pub tolerance: f32,
+}
+
+impl Default for PoseGraphConfig {
+    fn default() -> Self {
+        Self {
+            max_iterations: 200,
+            step: 1.0,
+            tolerance: 1.0e-5,
+        }
+    }
+}
+
+/// Outcome of [`PoseGraph::optimize`]. Cost is the weighted sum over edges
+/// of squared translation residual (m^2) plus squared rotation residual
+/// (rad^2); it is a diagnostic, not a calibrated likelihood.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseGraphResult {
+    pub iterations: usize,
+    pub converged: bool,
+    pub initial_cost: f32,
+    pub final_cost: f32,
+    pub max_correction_m: f32,
+    pub max_correction_rad: f32,
+}
+
+/// Bounded pose graph over keyframe poses, optimized by deterministic
+/// relaxation (Jacobi style): each sweep computes, for every node, the
+/// confidence-weighted average of the poses its incident edges imply, then
+/// moves every node a `step` fraction toward that average. Averaging —
+/// rather than satisfying edges one at a time — means contradictory
+/// measurements settle at a compromise instead of the last edge winning.
+/// Node 0 is
+/// the anchor and never moves, fixing the gauge; every other node must be
+/// connected to it through edges or optimization fails closed with
+/// [`SpatialError::InvalidMap`] instead of leaving an unanchored component
+/// to drift. Storage is caller-bounded and fail-closed like
+/// [`KeyframeStore`]; there is no heap allocation and no robust kernel, so
+/// a false loop closure will still distort the graph — gate closures
+/// before adding them (as `detect_loop_closure` does). This distributes
+/// drift across the graph; it is not map merging or global SLAM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseGraph<const N: usize, const E: usize> {
+    poses: [Option<Pose3>; N],
+    node_len: usize,
+    edges: [Option<PoseGraphEdge>; E],
+    edge_len: usize,
+}
+
+impl<const N: usize, const E: usize> PoseGraph<N, E> {
+    pub const fn new() -> Self {
+        Self {
+            poses: [None; N],
+            node_len: 0,
+            edges: [None; E],
+            edge_len: 0,
+        }
+    }
+
+    pub const fn node_count(&self) -> usize {
+        self.node_len
+    }
+
+    pub const fn edge_count(&self) -> usize {
+        self.edge_len
+    }
+
+    pub fn pose(&self, node: usize) -> Option<Pose3> {
+        self.poses.get(node).copied().flatten()
+    }
+
+    pub fn edge(&self, index: usize) -> Option<PoseGraphEdge> {
+        self.edges.get(index).copied().flatten()
+    }
+
+    /// Add a node with its estimated world pose. Returns the node index;
+    /// node 0 is the anchor during optimization.
+    pub fn add_node(&mut self, pose: Pose3) -> Result<usize, SpatialError> {
+        validate_pose(pose)?;
+        if self.node_len == N {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        let index = self.node_len;
+        self.poses[index] = Some(pose);
+        self.node_len += 1;
+        Ok(index)
+    }
+
+    /// Add a relative-pose constraint between two existing nodes.
+    /// Duplicate edges are allowed (independent measurements of the same
+    /// pair); self-edges are not.
+    pub fn add_edge(
+        &mut self,
+        from: usize,
+        to: usize,
+        relative: Pose3,
+        weight: f32,
+    ) -> Result<(), SpatialError> {
+        if from >= self.node_len || to >= self.node_len || from == to {
+            return Err(SpatialError::InvalidMap);
+        }
+        validate_pose(relative)?;
+        if !weight.is_finite() || weight <= 0.0 || weight > 1.0 {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        if self.edge_len == E {
+            return Err(SpatialError::CapacityExceeded);
+        }
+        self.edges[self.edge_len] = Some(PoseGraphEdge {
+            from,
+            to,
+            relative,
+            weight,
+        });
+        self.edge_len += 1;
+        Ok(())
+    }
+
+    /// Add a verified loop closure as an edge from the keyframe node to
+    /// the current node. The closure measures `current_to_keyframe`, so
+    /// the edge's relative pose (current expressed in the keyframe frame)
+    /// is its inverse.
+    pub fn add_loop_closure_edge(
+        &mut self,
+        keyframe_node: usize,
+        current_node: usize,
+        closure: &LoopClosure,
+        weight: f32,
+    ) -> Result<(), SpatialError> {
+        if !closure.rms_residual_m.is_finite()
+            || closure.rms_residual_m < 0.0
+            || !closure.inlier_ratio.is_finite()
+            || closure.inlier_ratio <= 0.0
+            || closure.inlier_ratio > 1.0
+        {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        validate_pose(closure.current_to_keyframe)?;
+        self.add_edge(
+            keyframe_node,
+            current_node,
+            pose_inverse(closure.current_to_keyframe),
+            weight,
+        )
+    }
+
+    fn cost(&self) -> f32 {
+        let mut total = 0.0_f32;
+        for edge in self.edges[..self.edge_len].iter().flatten() {
+            let (Some(from_pose), Some(to_pose)) =
+                (self.pose(edge.from), self.pose(edge.to))
+            else {
+                continue;
+            };
+            let predicted = pose_compose(pose_inverse(from_pose), to_pose);
+            let translation = vec_sub(predicted.position_m, edge.relative.position_m);
+            let rotation =
+                orientation_angle_between(edge.relative.orientation, predicted.orientation);
+            total += edge.weight * (vec_dot(translation, translation) + rotation * rotation);
+        }
+        total
+    }
+
+    /// Relax the graph toward consistency with its edges, in place.
+    /// `converged` means corrections fell below tolerance, not that the
+    /// cost reached zero: mutually inconsistent measurements converge to
+    /// a compromise with residual cost, which `final_cost` reports. When
+    /// the iteration budget runs out first, `converged` is false with
+    /// the cost actually reached.
+    pub fn optimize(
+        &mut self,
+        config: PoseGraphConfig,
+    ) -> Result<PoseGraphResult, SpatialError> {
+        if config.max_iterations == 0
+            || !config.step.is_finite()
+            || config.step <= 0.0
+            || config.step > 1.0
+            || !config.tolerance.is_finite()
+            || config.tolerance <= 0.0
+        {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        if self.node_len < 2 || self.edge_len == 0 {
+            return Err(SpatialError::InvalidMap);
+        }
+        // Every node must reach the anchor (node 0) through edges; an
+        // unconnected component has gauge freedom and must not silently
+        // keep its drifted poses.
+        let mut visited = [false; N];
+        let mut stack = [0_usize; N];
+        let mut stack_len = 1_usize;
+        visited[0] = true;
+        while stack_len > 0 {
+            stack_len -= 1;
+            let node = stack[stack_len];
+            for edge in self.edges[..self.edge_len].iter().flatten() {
+                let neighbour = if edge.from == node {
+                    edge.to
+                } else if edge.to == node {
+                    edge.from
+                } else {
+                    continue;
+                };
+                if !visited[neighbour] {
+                    visited[neighbour] = true;
+                    stack[stack_len] = neighbour;
+                    stack_len += 1;
+                }
+            }
+        }
+        if visited[..self.node_len].iter().any(|seen| !seen) {
+            return Err(SpatialError::InvalidMap);
+        }
+
+        let initial_cost = self.cost();
+        let mut result = PoseGraphResult {
+            iterations: 0,
+            converged: false,
+            initial_cost,
+            final_cost: initial_cost,
+            max_correction_m: 0.0,
+            max_correction_rad: 0.0,
+        };
+        for iteration in 1..=config.max_iterations {
+            // Accumulate the poses incident edges imply for each node,
+            // from the sweep-start snapshot, then apply all moves at
+            // once so edge order cannot bias the result.
+            let mut target_position = [Vec3::ZERO; N];
+            let mut target_orientation = [[0.0_f32; 4]; N];
+            let mut weight_sum = [0.0_f32; N];
+            for index in 0..self.edge_len {
+                let Some(edge) = self.edges[index] else {
+                    continue;
+                };
+                let (Some(from_pose), Some(to_pose)) =
+                    (self.pose(edge.from), self.pose(edge.to))
+                else {
+                    continue;
+                };
+                let implied = [
+                    (edge.to, to_pose, pose_compose(from_pose, edge.relative)),
+                    (
+                        edge.from,
+                        from_pose,
+                        pose_compose(to_pose, pose_inverse(edge.relative)),
+                    ),
+                ];
+                for (node, current, target) in implied {
+                    if node == 0 {
+                        continue;
+                    }
+                    target_position[node] = vec_add(
+                        target_position[node],
+                        vec_scale(target.position_m, edge.weight),
+                    );
+                    let sign = if current.orientation.x * target.orientation.x
+                        + current.orientation.y * target.orientation.y
+                        + current.orientation.z * target.orientation.z
+                        + current.orientation.w * target.orientation.w
+                        < 0.0
+                    {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    let components = [
+                        target.orientation.x,
+                        target.orientation.y,
+                        target.orientation.z,
+                        target.orientation.w,
+                    ];
+                    for (slot, component) in
+                        target_orientation[node].iter_mut().zip(components)
+                    {
+                        *slot += sign * edge.weight * component;
+                    }
+                    weight_sum[node] += edge.weight;
+                }
+            }
+            let mut max_correction_m = 0.0_f32;
+            let mut max_correction_rad = 0.0_f32;
+            for node in 1..self.node_len {
+                if weight_sum[node] <= 0.0 {
+                    continue;
+                }
+                let Some(current) = self.pose(node) else {
+                    continue;
+                };
+                let averaged = Pose3 {
+                    position_m: vec_scale(
+                        target_position[node],
+                        1.0 / weight_sum[node],
+                    ),
+                    orientation: quaternion_normalized(Quaternion {
+                        x: target_orientation[node][0],
+                        y: target_orientation[node][1],
+                        z: target_orientation[node][2],
+                        w: target_orientation[node][3],
+                    })
+                    .unwrap_or(current.orientation),
+                };
+                let moved = pose_lerp(current, averaged, config.step);
+                let distance = vec_norm(vec_sub(moved.position_m, current.position_m));
+                if distance > max_correction_m {
+                    max_correction_m = distance;
+                }
+                let turned =
+                    orientation_angle_between(current.orientation, moved.orientation);
+                if turned > max_correction_rad {
+                    max_correction_rad = turned;
+                }
+                self.poses[node] = Some(moved);
+            }
+            result.iterations = iteration;
+            result.max_correction_m = max_correction_m;
+            result.max_correction_rad = max_correction_rad;
+            if max_correction_m < config.tolerance
+                && max_correction_rad < config.tolerance
+            {
+                result.converged = true;
+                break;
+            }
+        }
+        result.final_cost = self.cost();
+        if !result.final_cost.is_finite() {
+            return Err(SpatialError::InvalidMap);
+        }
+        Ok(result)
+    }
+}
+
+impl<const N: usize, const E: usize> Default for PoseGraph<N, E> {
     fn default() -> Self {
         Self::new()
     }
@@ -2402,5 +2833,175 @@ mod tests {
             Err(SpatialError::InsufficientPoints)
         );
         assert!(fresh.is_empty());
+    }
+
+    fn pose_yaw(x: f32, y: f32, yaw_rad: f32) -> Pose3 {
+        Pose3 {
+            position_m: Vec3::new(x, y, 0.0),
+            orientation: Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: libm::sinf(0.5 * yaw_rad),
+                w: libm::cosf(0.5 * yaw_rad),
+            },
+        }
+    }
+
+    #[test]
+    fn pose_graph_distributes_loop_drift_and_keeps_anchor() {
+        // True square (0,0)->(1,0)->(1,1)->(0,1); estimates drift along
+        // the way, worst at the last node. Odometry edges carry the true
+        // relative poses and the closing edge 0->3 pins the loop.
+        let mut graph = PoseGraph::<4, 4>::new();
+        graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(1.05, 0.02, 0.0)).unwrap();
+        graph.add_node(pose_at(1.10, 1.03, 0.0)).unwrap();
+        graph.add_node(pose_at(0.40, 1.05, 0.0)).unwrap();
+        graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+        graph.add_edge(1, 2, pose_at(0.0, 1.0, 0.0), 1.0).unwrap();
+        graph.add_edge(2, 3, pose_at(-1.0, 0.0, 0.0), 1.0).unwrap();
+        graph.add_edge(0, 3, pose_at(0.0, 1.0, 0.0), 1.0).unwrap();
+
+        let result = graph.optimize(PoseGraphConfig::default()).unwrap();
+        assert!(result.converged, "result {result:?}");
+        assert!(result.initial_cost > 0.1, "cost {}", result.initial_cost);
+        assert!(result.final_cost < 1.0e-6, "cost {}", result.final_cost);
+        // Anchor never moves; drift is distributed back to the true square.
+        assert_eq!(graph.pose(0), Some(pose_at(0.0, 0.0, 0.0)));
+        for (node, (x, y)) in [(1, (1.0, 0.0)), (2, (1.0, 1.0)), (3, (0.0, 1.0))] {
+            let pose = graph.pose(node).unwrap();
+            assert!(
+                (pose.position_m.x - x).abs() < 0.01
+                    && (pose.position_m.y - y).abs() < 0.01,
+                "node {node} at {:?}",
+                pose.position_m
+            );
+        }
+    }
+
+    #[test]
+    fn pose_graph_corrects_orientation_drift() {
+        let mut graph = PoseGraph::<2, 1>::new();
+        graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_yaw(1.2, 0.1, 0.3)).unwrap();
+        graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+
+        let result = graph.optimize(PoseGraphConfig::default()).unwrap();
+        assert!(result.converged, "result {result:?}");
+        let pose = graph.pose(1).unwrap();
+        assert!((pose.position_m.x - 1.0).abs() < 0.01);
+        assert!(pose.position_m.y.abs() < 0.01);
+        assert!(
+            orientation_angle_between(Quaternion::IDENTITY, pose.orientation) < 0.01,
+            "orientation {:?}",
+            pose.orientation
+        );
+    }
+
+    #[test]
+    fn pose_graph_loop_closure_edge_inverts_measurement() {
+        // Current scan sits at x=1 in the keyframe frame, so the measured
+        // current-to-keyframe transform translates by (-1, 0); the graph
+        // edge must carry its inverse.
+        let closure = LoopClosure {
+            keyframe_id: 0,
+            current_id: 5,
+            current_to_keyframe: pose_at(-1.0, 0.0, 0.0),
+            rms_residual_m: 0.01,
+            correspondences: 10,
+            inlier_ratio: 0.9,
+            estimated_pose_distance_m: 0.2,
+        };
+        let mut graph = PoseGraph::<2, 1>::new();
+        graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(1.3, 0.0, 0.0)).unwrap();
+        graph.add_loop_closure_edge(0, 1, &closure, 0.9).unwrap();
+        let edge = graph.edge(0).unwrap();
+        assert!((edge.relative.position_m.x - 1.0).abs() < 1.0e-6);
+
+        let result = graph.optimize(PoseGraphConfig::default()).unwrap();
+        assert!(result.converged, "result {result:?}");
+        assert!((graph.pose(1).unwrap().position_m.x - 1.0).abs() < 0.01);
+
+        let bad = LoopClosure {
+            inlier_ratio: 1.5,
+            ..closure
+        };
+        let mut other = PoseGraph::<2, 1>::new();
+        other.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        other.add_node(pose_at(1.0, 0.0, 0.0)).unwrap();
+        assert_eq!(
+            other.add_loop_closure_edge(0, 1, &bad, 0.9),
+            Err(SpatialError::InvalidConfiguration)
+        );
+    }
+
+    #[test]
+    fn pose_graph_fails_closed_on_unanchored_or_invalid_input() {
+        // Node 2 has no path to the anchor: optimization must refuse
+        // rather than leave its drifted pose in place.
+        let mut graph = PoseGraph::<3, 2>::new();
+        graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(1.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(5.0, 5.0, 0.0)).unwrap();
+        graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+        assert_eq!(
+            graph.optimize(PoseGraphConfig::default()),
+            Err(SpatialError::InvalidMap)
+        );
+        assert_eq!(
+            graph.add_edge(1, 1, pose_at(0.0, 0.0, 0.0), 1.0),
+            Err(SpatialError::InvalidMap)
+        );
+        assert_eq!(
+            graph.add_edge(0, 9, pose_at(0.0, 0.0, 0.0), 1.0),
+            Err(SpatialError::InvalidMap)
+        );
+        assert_eq!(
+            graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 0.0),
+            Err(SpatialError::InvalidConfiguration)
+        );
+        assert_eq!(
+            graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.5),
+            Err(SpatialError::InvalidConfiguration)
+        );
+        assert_eq!(
+            graph.add_node(pose_at(f32::NAN, 0.0, 0.0)),
+            Err(SpatialError::InvalidConfiguration)
+        );
+
+        let mut tiny = PoseGraph::<1, 1>::new();
+        tiny.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        assert_eq!(
+            tiny.add_node(pose_at(1.0, 0.0, 0.0)),
+            Err(SpatialError::CapacityExceeded)
+        );
+        assert_eq!(
+            tiny.optimize(PoseGraphConfig::default()),
+            Err(SpatialError::InvalidMap)
+        );
+    }
+
+    #[test]
+    fn pose_graph_settles_at_compromise_on_inconsistent_edges() {
+        // Two contradictory measurements of the same pair cannot both be
+        // satisfied; the optimizer must settle between them and report
+        // the residual cost instead of letting one edge win.
+        let mut graph = PoseGraph::<2, 2>::new();
+        graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(1.0, 0.0, 0.0)).unwrap();
+        graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+        graph.add_edge(0, 1, pose_at(2.0, 0.0, 0.0), 1.0).unwrap();
+
+        let result = graph.optimize(PoseGraphConfig::default()).unwrap();
+        assert!(result.converged, "result {result:?}");
+        assert!(
+            (result.final_cost - 0.5).abs() < 0.01,
+            "cost {}",
+            result.final_cost
+        );
+        assert!(result.final_cost < result.initial_cost);
+        let x = graph.pose(1).unwrap().position_m.x;
+        assert!((x - 1.5).abs() < 0.01, "x {x}");
     }
 }

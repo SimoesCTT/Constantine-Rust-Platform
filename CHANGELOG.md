@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.4-development — pose-graph optimization
+
+- Added `constantine-spatial::PoseGraph`: fixed-capacity, allocation-free
+  pose graph over keyframe poses with confidence-weighted relative-pose
+  edges. `add_loop_closure_edge` turns a verified `LoopClosure` into an
+  edge (inverting its current-to-keyframe measurement).
+- `optimize` relaxes Jacobi-style — each node moves a step fraction toward
+  the confidence-weighted average of the poses its incident edges imply —
+  so contradictory measurements settle at a compromise with reported
+  residual cost. Node 0 is the anchor; nodes with no edge path to it fail
+  closed. No robust kernel: false closures must be gated before adding.
+  Drift distribution only — no map merging, place-recognition descriptor,
+  or global SLAM.
+- Five new tests (square-loop drift distribution with fixed anchor,
+  orientation-drift correction, loop-closure edge inversion,
+  unanchored/invalid-input rejection, compromise settling on inconsistent
+  edges). Verified 2026-12-22: `cargo test --workspace` 199 passed,
+  0 failed; `cargo build --workspace --release` clean. HIL/field
+  qualification remain outstanding.
+
 ## 0.9.4-development — loop-closure detection
 
 - Added `constantine-spatial::KeyframeStore`: fixed-capacity, fail-closed

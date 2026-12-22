@@ -27,12 +27,12 @@ Constantine is an **integrated software foundation, not production SLAM or
 autonomy**. There are no board-specific LiDAR/IMU/GNSS/wheel drivers, no
 actuator implementation, and no hardware-in-the-loop or field qualification.
 ICP here is a bounded local point-to-point optimizer. Loop-closure
-*detection* against a bounded keyframe store is implemented (see below),
-but there is no pose-graph optimization, map merging, or
-tightly-coupled LiDAR-inertial odometry. Sensor adapters are contracts, not
-drivers.
+*detection* against a bounded keyframe store and bounded pose-graph
+optimization over keyframe poses are implemented (see below), but there
+is no place-recognition descriptor, map merging, or tightly-coupled
+LiDAR-inertial odometry. Sensor adapters are contracts, not drivers.
 
-Verified 2026-12-17: `cargo test --workspace` — **194 tests passed, 0
+Verified 2026-12-22: `cargo test --workspace` — **199 tests passed, 0
 failed**; `cargo build --workspace --release` clean; source-manifest, static,
 package, test-inventory, and legacy-inventory checks pass.
 
@@ -158,14 +158,34 @@ ICP seeded from the relative estimated pose. A closure is reported only
 when registration converges, explains at least the configured fraction of
 the current scan, and its correction stays within the pose-uncertainty
 bound; among verified candidates the lowest RMS residual wins. The result
-carries the measured current-to-keyframe relative pose for a pose-graph
-layer above this crate. This is detection plus a relative-pose measurement:
-no pose-graph optimization, map merging, place-recognition descriptor, or
-global SLAM is claimed, and candidates outside the pose-distance gate are
-never verified. Verified 2026-12-17 in the full workspace run (194 tests
-passed), including revisit detection with correction recovery, temporal
-exclusion, dissimilar-scan rejection, pose-distance gating, and bounded
-store validation.
+carries the measured current-to-keyframe relative pose for the pose-graph
+layer below. This is detection plus a relative-pose measurement: no map
+merging, place-recognition descriptor, or global SLAM is claimed, and
+candidates outside the pose-distance gate are never verified. Verified
+2026-12-17 in the full workspace run (194 tests passed), including revisit
+detection with correction recovery, temporal exclusion, dissimilar-scan
+rejection, pose-distance gating, and bounded store validation.
+
+## Pose-graph optimization (0.9.4 development)
+
+`constantine-spatial::PoseGraph` is a fixed-capacity, allocation-free pose
+graph over keyframe poses. Edges carry measured relative poses with a
+normalized confidence weight — odometry between consecutive keyframes, and
+verified loop closures via `add_loop_closure_edge`, which inverts the
+closure's current-to-keyframe measurement into an edge. `optimize` relaxes
+the graph Jacobi-style: each sweep moves every node a step fraction toward
+the confidence-weighted average of the poses its incident edges imply, so
+contradictory measurements settle at a compromise with reported residual
+cost instead of the last edge winning. Node 0 is the anchor and never
+moves; a node with no edge path to the anchor fails closed rather than
+keeping its drifted pose. There is no robust kernel, so a false loop
+closure will still distort the graph — closures must be gated before they
+are added, as `detect_loop_closure` does. This distributes drift across
+keyframes; it is not map merging or global SLAM. Verified 2026-12-22 in
+the full workspace run (199 tests passed), including square-loop drift
+distribution with a fixed anchor, orientation-drift correction,
+loop-closure edge inversion, unanchored/invalid-input rejection, and
+compromise settling on inconsistent edges.
 
 ## Install
 
