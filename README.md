@@ -27,12 +27,13 @@ Constantine is an **integrated software foundation, not production SLAM or
 autonomy**. There are no board-specific LiDAR/IMU/GNSS/wheel drivers, no
 actuator implementation, and no hardware-in-the-loop or field qualification.
 ICP here is a bounded local point-to-point optimizer. Loop-closure
-*detection* against a bounded keyframe store and bounded pose-graph
+*detection* against a bounded keyframe store (pose-gated and
+place-descriptor candidate retrieval), and bounded pose-graph
 optimization over keyframe poses are implemented (see below), but there
-is no place-recognition descriptor, map merging, or tightly-coupled
+is no map merging or tightly-coupled
 LiDAR-inertial odometry. Sensor adapters are contracts, not drivers.
 
-Verified 2026-12-22: `cargo test --workspace` — **199 tests passed, 0
+Verified 2026-12-27: `cargo test --workspace` — **204 tests passed, 0
 failed**; `cargo build --workspace --release` clean; source-manifest, static,
 package, test-inventory, and legacy-inventory checks pass.
 
@@ -160,8 +161,9 @@ the current scan, and its correction stays within the pose-uncertainty
 bound; among verified candidates the lowest RMS residual wins. The result
 carries the measured current-to-keyframe relative pose for the pose-graph
 layer below. This is detection plus a relative-pose measurement: no map
-merging, place-recognition descriptor, or global SLAM is claimed, and
-candidates outside the pose-distance gate are never verified. Verified
+merging or global SLAM is claimed, and this pose-gated path never
+verifies candidates outside its distance gate (the place-recognition
+path below covers drifted revisits). Verified
 2026-12-17 in the full workspace run (194 tests passed), including revisit
 detection with correction recovery, temporal exclusion, dissimilar-scan
 rejection, pose-distance gating, and bounded store validation.
@@ -186,6 +188,27 @@ the full workspace run (199 tests passed), including square-loop drift
 distribution with a fixed anchor, orientation-drift correction,
 loop-closure edge inversion, unanchored/invalid-input rejection, and
 compromise settling on inconsistent edges.
+
+## Place-recognition loop closure (0.9.4 development)
+
+Each stored keyframe now also carries a `PlaceDescriptor`: a normalized
+12-sector azimuth by 4-ring radial occupancy histogram of its scan.
+`detect_loop_closure_by_place` retrieves candidates by descriptor
+similarity — rotationally invariant over whole-sector shifts, so a
+revisit facing a different heading still matches, and the winning shift
+seeds the verifying reciprocal ICP with a coarse yaw. There is no
+estimated-pose-distance gate on this path, so a revisit whose pose
+estimate has drifted far beyond the pose-gated path's bound can still
+close; the physical revisit must be within the configured correction
+bound of the keyframe sensor origin. The descriptor is deliberately
+coarse — height-blind and density-sensitive, and different places with
+similar radial layouts can collide — so it only proposes candidates and
+ICP verification still decides. This is candidate retrieval plus the
+same relative-pose measurement: no map merging or global SLAM. Verified
+2026-12-27 in the full workspace run (204 tests passed), including
+descriptor rotation invariance, a 100 m-drifted rotated revisit closing
+where the pose-gated path cannot, dissimilar-scan rejection, temporal
+exclusion, and config/input validation.
 
 ## Install
 

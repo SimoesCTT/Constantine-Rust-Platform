@@ -1075,6 +1075,169 @@ pub fn match_scan_icp_reciprocal_seeded<const R: usize, const S: usize>(
     match_scan_icp_seeded_impl(reference, source, config, initial_guess, true)
 }
 
+/// Azimuth sectors in a [`PlaceDescriptor`] (30 degrees each).
+pub const PLACE_DESCRIPTOR_SECTORS: usize = 12;
+/// Radial rings in a [`PlaceDescriptor`]: 0-3 m, 3-8 m, 8-20 m, beyond 20 m.
+pub const PLACE_DESCRIPTOR_RINGS: usize = 4;
+
+/// Coarse place-recognition descriptor for one scan: a normalized
+/// azimuth-sector by radial-ring occupancy histogram in the sensor frame.
+/// It exists to retrieve loop-closure candidates when the estimated pose
+/// has drifted too far for the pose-distance gate in
+/// [`KeyframeStore::detect_loop_closure`] to ever verify them.
+///
+/// The descriptor is deliberately coarse. It is height-blind and
+/// density-sensitive (bins hold the fraction of scan points, so a denser
+/// scan of the same place shifts the histogram), and two different places
+/// with similar radial layouts can collide. It therefore only *proposes*
+/// candidates; [`KeyframeStore::detect_loop_closure_by_place`] still
+/// requires reciprocal ICP verification before reporting a closure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceDescriptor {
+    bins: [f32; PLACE_DESCRIPTOR_SECTORS * PLACE_DESCRIPTOR_RINGS],
+}
+
+/// Best rotational alignment of two descriptors: the L1 histogram distance
+/// (0 for identical layouts, at most 2) minimized over whole-sector
+/// azimuth shifts, and the winning shift. A shift of `s` means sector `i`
+/// of the queried descriptor matches sector `i - s` of the reference, i.e.
+/// the queried scan's geometry is rotated `s` sectors (30 degrees each)
+/// counterclockwise relative to the reference in the sensor frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceDescriptorMatch {
+    pub distance: f32,
+    pub sector_shift: usize,
+}
+
+/// Compute the place descriptor of a scan. An empty cloud yields an
+/// all-zero descriptor, which is distance 0 from another empty cloud;
+/// callers must gate on point count (the detection methods do).
+pub fn place_descriptor<const P: usize>(cloud: &PointCloud<P>) -> PlaceDescriptor {
+    let mut bins = [0.0_f32; PLACE_DESCRIPTOR_SECTORS * PLACE_DESCRIPTOR_RINGS];
+    let mut counted = 0_usize;
+    for point in cloud.points() {
+        let p = point.position_m;
+        let range = libm::sqrtf(p.x * p.x + p.y * p.y);
+        // Azimuth is undefined at the sensor origin (and below any real
+        // LiDAR's minimum range); such points carry no place layout.
+        if range < 0.05 {
+            continue;
+        }
+        counted += 1;
+        let ring = if range < 3.0 {
+            0
+        } else if range < 8.0 {
+            1
+        } else if range < 20.0 {
+            2
+        } else {
+            3
+        };
+        // atan2 in (-pi, pi]; fold to [0, 2pi) and quantize to sectors.
+        let mut azimuth = libm::atan2f(p.y, p.x);
+        if azimuth < 0.0 {
+            azimuth += 2.0 * core::f32::consts::PI;
+        }
+        let sector = ((azimuth / (2.0 * core::f32::consts::PI))
+            * PLACE_DESCRIPTOR_SECTORS as f32) as usize;
+        let sector = sector.min(PLACE_DESCRIPTOR_SECTORS - 1);
+        bins[sector * PLACE_DESCRIPTOR_RINGS + ring] += 1.0;
+    }
+    if counted == 0 {
+        return PlaceDescriptor { bins };
+    }
+    let inv = 1.0 / counted as f32;
+    for bin in &mut bins {
+        *bin *= inv;
+    }
+    PlaceDescriptor { bins }
+}
+
+impl PlaceDescriptor {
+    /// Normalized histogram bins, sector-major: `sector * RINGS + ring`.
+    pub fn bins(&self) -> &[f32; PLACE_DESCRIPTOR_SECTORS * PLACE_DESCRIPTOR_RINGS] {
+        &self.bins
+    }
+
+    /// Rotationally invariant distance to `reference`: the minimum L1
+    /// histogram distance over all whole-sector azimuth shifts, with the
+    /// winning shift (ties keep the smallest shift). The shift doubles as
+    /// a coarse yaw estimate for seeding registration.
+    pub fn best_alignment(&self, reference: &PlaceDescriptor) -> PlaceDescriptorMatch {
+        let mut best = PlaceDescriptorMatch {
+            distance: f32::MAX,
+            sector_shift: 0,
+        };
+        for shift in 0..PLACE_DESCRIPTOR_SECTORS {
+            let mut distance = 0.0_f32;
+            for sector in 0..PLACE_DESCRIPTOR_SECTORS {
+                let reference_sector =
+                    (sector + PLACE_DESCRIPTOR_SECTORS - shift) % PLACE_DESCRIPTOR_SECTORS;
+                for ring in 0..PLACE_DESCRIPTOR_RINGS {
+                    distance += (self.bins[sector * PLACE_DESCRIPTOR_RINGS + ring]
+                        - reference.bins[reference_sector * PLACE_DESCRIPTOR_RINGS + ring])
+                        .abs();
+                }
+            }
+            if distance < best.distance {
+                best = PlaceDescriptorMatch {
+                    distance,
+                    sector_shift: shift,
+                };
+            }
+        }
+        best
+    }
+}
+
+/// Place-recognition loop-closure gates. Unlike [`LoopClosureConfig`]
+/// there is no estimated-pose-distance gate: candidates are retrieved by
+/// descriptor similarity however far the pose estimate has drifted, then
+/// verified by reciprocal ICP seeded with the descriptor's coarse yaw.
+/// The physical revisit must still lie within `max_correction_m` of the
+/// keyframe sensor origin for registration to verify it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaceRecognitionConfig {
+    /// Minimum keyframe-index gap between the current scan and a candidate.
+    pub min_keyframe_separation: usize,
+    /// Maximum descriptor L1 distance (0..=2) for a candidate.
+    pub max_descriptor_distance: f32,
+    /// Maximum accepted registration translation (m) from the keyframe
+    /// sensor origin.
+    pub max_correction_m: f32,
+    /// Minimum fraction of current-scan points in accepted correspondences.
+    pub min_inlier_ratio: f32,
+    /// Registration settings used to verify each candidate.
+    pub icp: IcpConfig,
+}
+
+impl Default for PlaceRecognitionConfig {
+    fn default() -> Self {
+        Self {
+            min_keyframe_separation: 10,
+            max_descriptor_distance: 0.35,
+            max_correction_m: 5.0,
+            min_inlier_ratio: 0.5,
+            icp: IcpConfig::default(),
+        }
+    }
+}
+
+fn validate_icp_config(icp: IcpConfig) -> Result<(), SpatialError> {
+    if icp.min_correspondences < 3
+        || icp.max_iterations == 0
+        || !icp.max_correspondence_distance_m.is_finite()
+        || icp.max_correspondence_distance_m <= 0.0
+        || !icp.transform_tolerance.is_finite()
+        || icp.transform_tolerance <= 0.0
+        || !icp.max_rms_residual_m.is_finite()
+        || icp.max_rms_residual_m < 0.0
+    {
+        return Err(SpatialError::InvalidConfiguration);
+    }
+    Ok(())
+}
+
 /// Loop-closure detection gates. A candidate keyframe must be old enough
 /// (temporal exclusion, so a vehicle never "closes" against its own recent
 /// scans), near enough in estimated pose to be a plausible revisit, and the
@@ -1124,6 +1287,7 @@ struct Keyframe<const P: usize> {
     id: u64,
     pose: Pose3,
     cloud: PointCloud<P>,
+    descriptor: PlaceDescriptor,
 }
 
 fn validate_pose(pose: Pose3) -> Result<(), SpatialError> {
@@ -1194,7 +1358,13 @@ impl<const K: usize, const P: usize> KeyframeStore<K, P> {
             return Err(SpatialError::CapacityExceeded);
         }
         let id = self.next_id;
-        self.entries[self.len] = Some(Keyframe { id, pose, cloud });
+        let descriptor = place_descriptor(&cloud);
+        self.entries[self.len] = Some(Keyframe {
+            id,
+            pose,
+            cloud,
+            descriptor,
+        });
         self.len += 1;
         self.next_id += 1;
         Ok(id)
@@ -1227,17 +1397,10 @@ impl<const K: usize, const P: usize> KeyframeStore<K, P> {
             || !config.min_inlier_ratio.is_finite()
             || config.min_inlier_ratio <= 0.0
             || config.min_inlier_ratio > 1.0
-            || config.icp.min_correspondences < 3
-            || config.icp.max_iterations == 0
-            || !config.icp.max_correspondence_distance_m.is_finite()
-            || config.icp.max_correspondence_distance_m <= 0.0
-            || !config.icp.transform_tolerance.is_finite()
-            || config.icp.transform_tolerance <= 0.0
-            || !config.icp.max_rms_residual_m.is_finite()
-            || config.icp.max_rms_residual_m < 0.0
         {
             return Err(SpatialError::InvalidConfiguration);
         }
+        validate_icp_config(config.icp)?;
         validate_pose(current_pose)?;
         if current_cloud.len() < config.icp.min_correspondences {
             return Err(SpatialError::InsufficientPoints);
@@ -1307,6 +1470,123 @@ impl<const K: usize, const P: usize> KeyframeStore<K, P> {
                 correspondences: result.correspondences,
                 inlier_ratio,
                 estimated_pose_distance_m: pose_distance,
+            };
+            if best
+                .map(|previous| closure.rms_residual_m < previous.rms_residual_m)
+                .unwrap_or(true)
+            {
+                best = Some(closure);
+            }
+        }
+        Ok(best)
+    }
+
+    /// Check whether the current scan closes a loop against a stored
+    /// keyframe, retrieving candidates by place descriptor instead of
+    /// estimated-pose distance. This is the path for a revisit whose pose
+    /// estimate has drifted beyond [`LoopClosureConfig`]'s distance gate:
+    /// `current_pose` is used only to report `estimated_pose_distance_m`,
+    /// never to gate or seed. Candidates behind the temporal-exclusion
+    /// gate whose descriptor distance is within
+    /// `config.max_descriptor_distance` are verified with reciprocal ICP
+    /// seeded by the descriptor's coarse yaw alignment (zero translation:
+    /// the physical revisit must be within `config.max_correction_m` of
+    /// the keyframe sensor origin). A closure is reported only when
+    /// registration converges, explains at least `min_inlier_ratio` of the
+    /// current scan, and stays within the correction bound; among verified
+    /// candidates the lowest RMS residual wins (ties keep the older
+    /// keyframe). `Ok(None)` means no candidate verified; a descriptor
+    /// collision alone never reports a closure.
+    pub fn detect_loop_closure_by_place(
+        &self,
+        current_pose: Pose3,
+        current_cloud: &PointCloud<P>,
+        config: PlaceRecognitionConfig,
+    ) -> Result<Option<LoopClosure>, SpatialError> {
+        if config.min_keyframe_separation == 0
+            || !config.max_descriptor_distance.is_finite()
+            || config.max_descriptor_distance <= 0.0
+            || config.max_descriptor_distance > 2.0
+            || !config.max_correction_m.is_finite()
+            || config.max_correction_m <= 0.0
+            || !config.min_inlier_ratio.is_finite()
+            || config.min_inlier_ratio <= 0.0
+            || config.min_inlier_ratio > 1.0
+        {
+            return Err(SpatialError::InvalidConfiguration);
+        }
+        validate_icp_config(config.icp)?;
+        validate_pose(current_pose)?;
+        if current_cloud.len() < config.icp.min_correspondences {
+            return Err(SpatialError::InsufficientPoints);
+        }
+        if self.len > 0 {
+            if let Some(latest) = self.entries[self.len - 1] {
+                if current_cloud.timestamp().0 <= latest.cloud.timestamp().0 {
+                    return Err(SpatialError::NonMonotonicTimestamp);
+                }
+            }
+        }
+
+        let current_id = self.next_id;
+        let current_descriptor = place_descriptor(current_cloud);
+        let mut best: Option<LoopClosure> = None;
+        for entry in self.entries[..self.len].iter() {
+            let keyframe = match entry {
+                Some(keyframe) => keyframe,
+                None => continue,
+            };
+            if current_id - keyframe.id < config.min_keyframe_separation as u64 {
+                continue;
+            }
+            let alignment = current_descriptor.best_alignment(&keyframe.descriptor);
+            if !alignment.distance.is_finite()
+                || alignment.distance > config.max_descriptor_distance
+            {
+                continue;
+            }
+            // Seed: undo the descriptor's sector rotation. A shift of s
+            // means current geometry is rotated s sectors counterclockwise
+            // from the keyframe's, so mapping current points into the
+            // keyframe frame starts from a yaw of -s sectors.
+            let half_yaw = -(alignment.sector_shift as f32) * core::f32::consts::PI
+                / PLACE_DESCRIPTOR_SECTORS as f32;
+            let seed = Pose3 {
+                position_m: Vec3::ZERO,
+                orientation: Quaternion {
+                    x: 0.0,
+                    y: 0.0,
+                    z: libm::sinf(half_yaw),
+                    w: libm::cosf(half_yaw),
+                },
+            };
+            let result = match match_scan_icp_reciprocal_seeded(
+                &keyframe.cloud,
+                current_cloud,
+                config.icp,
+                seed,
+            ) {
+                Ok(result) => result,
+                Err(_) => continue,
+            };
+            let inlier_ratio = result.correspondences as f32 / current_cloud.len() as f32;
+            if !result.converged
+                || inlier_ratio < config.min_inlier_ratio
+                || vec_norm(result.source_to_reference.position_m) > config.max_correction_m
+            {
+                continue;
+            }
+            let closure = LoopClosure {
+                keyframe_id: keyframe.id,
+                current_id,
+                current_to_keyframe: result.source_to_reference,
+                rms_residual_m: result.rms_residual_m,
+                correspondences: result.correspondences,
+                inlier_ratio,
+                estimated_pose_distance_m: vec_norm(vec_sub(
+                    current_pose.position_m,
+                    keyframe.pose.position_m,
+                )),
             };
             if best
                 .map(|previous| closure.rms_residual_m < previous.rms_residual_m)
@@ -2833,6 +3113,143 @@ mod tests {
             Err(SpatialError::InsufficientPoints)
         );
         assert!(fresh.is_empty());
+    }
+
+    fn place_config() -> PlaceRecognitionConfig {
+        PlaceRecognitionConfig {
+            min_keyframe_separation: 3,
+            max_descriptor_distance: 0.35,
+            max_correction_m: 5.0,
+            min_inlier_ratio: 0.5,
+            icp: loop_config().icp,
+        }
+    }
+
+    /// The asymmetric geometry rotated +90 degrees about the sensor origin
+    /// (three descriptor sectors), then shifted: a revisit facing a
+    /// different heading.
+    fn rotated_cloud(timestamp: u64, shift: Vec3) -> PointCloud<12> {
+        let base = asymmetric_cloud(timestamp, Vec3::ZERO, 1.0);
+        let mut cloud = PointCloud::<12>::new(TimestampNs(timestamp));
+        for p in base.points() {
+            cloud
+                .push(point(
+                    -p.position_m.y + shift.x,
+                    p.position_m.x + shift.y,
+                    p.position_m.z + shift.z,
+                ))
+                .unwrap();
+        }
+        cloud
+    }
+
+    #[test]
+    fn place_descriptor_is_rotation_invariant_and_separates_places() {
+        let reference = place_descriptor(&asymmetric_cloud(10, Vec3::ZERO, 1.0));
+        let rotated = place_descriptor(&rotated_cloud(20, Vec3::ZERO));
+        let alignment = rotated.best_alignment(&reference);
+        assert!(
+            alignment.distance < 0.01,
+            "rotated distance {}",
+            alignment.distance
+        );
+        assert_eq!(alignment.sector_shift, 3);
+
+        // Unrelated geometry (scaled and far away) stays well outside the
+        // default candidate threshold at every shift.
+        let elsewhere = place_descriptor(&asymmetric_cloud(
+            30,
+            Vec3::new(10.0, 10.0, 10.0),
+            3.0,
+        ));
+        assert!(elsewhere.best_alignment(&reference).distance > 0.35);
+    }
+
+    #[test]
+    fn place_recognition_finds_revisit_beyond_pose_distance_gate() {
+        let store = revisited_store();
+        // Same place as keyframe 0, facing +90 degrees, but the estimated
+        // pose has drifted 100 m away: the pose-gated path cannot verify
+        // any candidate, the descriptor path must.
+        let current = rotated_cloud(50, Vec3::new(0.1, -0.05, 0.02));
+        assert_eq!(
+            store.detect_loop_closure(pose_at(100.0, 0.0, 0.0), &current, loop_config()),
+            Ok(None)
+        );
+        let closure = store
+            .detect_loop_closure_by_place(pose_at(100.0, 0.0, 0.0), &current, place_config())
+            .unwrap()
+            .expect("descriptor candidate must verify against keyframe 0");
+        assert_eq!(closure.keyframe_id, 0);
+        assert_eq!(closure.current_id, 4);
+        assert!(closure.rms_residual_m < 0.02, "rms {}", closure.rms_residual_m);
+        assert!(closure.inlier_ratio > 0.9);
+        assert!((closure.estimated_pose_distance_m - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn place_recognition_rejects_dissimilar_scan() {
+        let store = revisited_store();
+        let current = asymmetric_cloud(50, Vec3::new(10.0, 10.0, 10.0), 3.0);
+        assert_eq!(
+            store.detect_loop_closure_by_place(
+                pose_at(100.0, 0.0, 0.0),
+                &current,
+                place_config()
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn place_recognition_temporal_exclusion_blocks_recent_keyframes() {
+        let store = revisited_store();
+        let current = rotated_cloud(50, Vec3::new(0.1, -0.05, 0.02));
+        let config = PlaceRecognitionConfig {
+            min_keyframe_separation: 10,
+            ..place_config()
+        };
+        assert_eq!(
+            store.detect_loop_closure_by_place(pose_at(100.0, 0.0, 0.0), &current, config),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn place_recognition_validates_config_and_input() {
+        let store = revisited_store();
+        let current = rotated_cloud(50, Vec3::ZERO);
+        for config in [
+            PlaceRecognitionConfig {
+                min_keyframe_separation: 0,
+                ..place_config()
+            },
+            PlaceRecognitionConfig {
+                max_descriptor_distance: 2.5,
+                ..place_config()
+            },
+            PlaceRecognitionConfig {
+                max_correction_m: 0.0,
+                ..place_config()
+            },
+            PlaceRecognitionConfig {
+                min_inlier_ratio: 1.5,
+                ..place_config()
+            },
+        ] {
+            assert_eq!(
+                store.detect_loop_closure_by_place(pose_at(0.0, 0.0, 0.0), &current, config),
+                Err(SpatialError::InvalidConfiguration)
+            );
+        }
+        assert_eq!(
+            store.detect_loop_closure_by_place(
+                pose_at(0.0, 0.0, 0.0),
+                &PointCloud::<12>::new(TimestampNs(50)),
+                place_config()
+            ),
+            Err(SpatialError::InsufficientPoints)
+        );
     }
 
     fn pose_yaw(x: f32, y: f32, yaw_rad: f32) -> Pose3 {

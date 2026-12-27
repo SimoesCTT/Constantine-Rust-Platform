@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.4-development — place-recognition loop closure
+
+- Added `constantine-spatial::PlaceDescriptor`: normalized 12-sector
+  azimuth by 4-ring radial occupancy histogram per scan, stored with each
+  keyframe. `best_alignment` is rotationally invariant over whole-sector
+  shifts and reports the winning shift as a coarse yaw estimate.
+- Added `KeyframeStore::detect_loop_closure_by_place`: candidates are
+  retrieved by descriptor similarity with no estimated-pose-distance
+  gate, so a revisit whose pose estimate has drifted beyond the
+  pose-gated path's bound can still close. Verification is unchanged in
+  kind — reciprocal ICP (seeded with the descriptor yaw), convergence,
+  inlier-ratio, and correction-bound acceptance; a descriptor collision
+  alone never reports a closure. The descriptor is height-blind and
+  density-sensitive; candidate retrieval plus relative-pose measurement
+  only — no map merging or global SLAM.
+- Five new tests (descriptor rotation invariance/separation, 100 m-drifted
+  rotated revisit, dissimilar rejection, temporal exclusion,
+  config/input validation). Verified 2026-12-27: `cargo test --workspace`
+  204 passed, 0 failed; `cargo build --workspace --release` clean.
+  HIL/field qualification remain outstanding.
+
 ## 0.9.4-development — pose-graph optimization
 
 - Added `constantine-spatial::PoseGraph`: fixed-capacity, allocation-free
