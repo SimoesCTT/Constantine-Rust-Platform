@@ -1698,6 +1698,16 @@ pub struct PoseGraphConfig {
     /// correction (m) and the largest orientation correction (rad) in a
     /// sweep.
     pub tolerance: f32,
+    /// Huber robust-kernel threshold on an edge's combined residual norm
+    /// `sqrt(translation_m^2 + rotation_rad^2)`. An edge whose residual
+    /// exceeds the threshold is down-weighted by `threshold / residual`
+    /// for that sweep (iteratively reweighted least squares), so a false
+    /// loop closure pulls with bounded force instead of dragging the
+    /// graph to a least-squares compromise with it. Consistent edges are
+    /// unaffected once their residual falls below the threshold, so a
+    /// genuine closure still closes fully. `0.0` disables the kernel and
+    /// restores plain least-squares relaxation.
+    pub robust_threshold: f32,
 }
 
 impl Default for PoseGraphConfig {
@@ -1706,13 +1716,16 @@ impl Default for PoseGraphConfig {
             max_iterations: 200,
             step: 1.0,
             tolerance: 1.0e-5,
+            robust_threshold: 1.0,
         }
     }
 }
 
-/// Outcome of [`PoseGraph::optimize`]. Cost is the weighted sum over edges
-/// of squared translation residual (m^2) plus squared rotation residual
-/// (rad^2); it is a diagnostic, not a calibrated likelihood.
+/// Outcome of [`PoseGraph::optimize`]. Cost is the raw weighted sum over
+/// edges of squared translation residual (m^2) plus squared rotation
+/// residual (rad^2), before any robust down-weighting; it is a
+/// diagnostic, not a calibrated likelihood. A large final cost together
+/// with down-weighted edges points at a rejected outlier measurement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PoseGraphResult {
     pub iterations: usize,
@@ -1721,6 +1734,12 @@ pub struct PoseGraphResult {
     pub final_cost: f32,
     pub max_correction_m: f32,
     pub max_correction_rad: f32,
+    /// Edges whose final residual exceeds the robust threshold and were
+    /// therefore down-weighted in the last sweep (0 when the kernel is
+    /// disabled). These are candidate false closures to inspect, not
+    /// proof of falsity: a genuine closure the graph has not yet
+    /// absorbed also counts until its residual falls.
+    pub robust_downweighted_edges: usize,
 }
 
 /// Bounded pose graph over keyframe poses, optimized by deterministic
@@ -1734,9 +1753,12 @@ pub struct PoseGraphResult {
 /// connected to it through edges or optimization fails closed with
 /// [`SpatialError::InvalidMap`] instead of leaving an unanchored component
 /// to drift. Storage is caller-bounded and fail-closed like
-/// [`KeyframeStore`]; there is no heap allocation and no robust kernel, so
-/// a false loop closure will still distort the graph — gate closures
-/// before adding them (as `detect_loop_closure` does). This distributes
+/// [`KeyframeStore`]; there is no heap allocation. A Huber robust kernel
+/// (see [`PoseGraphConfig::robust_threshold`]) bounds the pull of any
+/// single edge, so a false loop closure distorts the graph far less than
+/// under plain least squares — but it still distorts it, so closures
+/// should still be gated before adding them (as `detect_loop_closure`
+/// does). This distributes
 /// drift across the graph; it is not map merging or global SLAM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PoseGraph<const N: usize, const E: usize> {
@@ -1843,19 +1865,26 @@ impl<const N: usize, const E: usize> PoseGraph<N, E> {
         )
     }
 
+    /// Combined residual norm of one edge at the current poses:
+    /// `sqrt(translation_m^2 + rotation_rad^2)`.
+    fn edge_residual(&self, edge: &PoseGraphEdge) -> Option<f32> {
+        let from_pose = self.pose(edge.from)?;
+        let to_pose = self.pose(edge.to)?;
+        let predicted = pose_compose(pose_inverse(from_pose), to_pose);
+        let translation = vec_sub(predicted.position_m, edge.relative.position_m);
+        let rotation =
+            orientation_angle_between(edge.relative.orientation, predicted.orientation);
+        Some(libm::sqrtf(
+            vec_dot(translation, translation) + rotation * rotation,
+        ))
+    }
+
     fn cost(&self) -> f32 {
         let mut total = 0.0_f32;
         for edge in self.edges[..self.edge_len].iter().flatten() {
-            let (Some(from_pose), Some(to_pose)) =
-                (self.pose(edge.from), self.pose(edge.to))
-            else {
-                continue;
-            };
-            let predicted = pose_compose(pose_inverse(from_pose), to_pose);
-            let translation = vec_sub(predicted.position_m, edge.relative.position_m);
-            let rotation =
-                orientation_angle_between(edge.relative.orientation, predicted.orientation);
-            total += edge.weight * (vec_dot(translation, translation) + rotation * rotation);
+            if let Some(residual) = self.edge_residual(edge) {
+                total += edge.weight * residual * residual;
+            }
         }
         total
     }
@@ -1876,6 +1905,8 @@ impl<const N: usize, const E: usize> PoseGraph<N, E> {
             || config.step > 1.0
             || !config.tolerance.is_finite()
             || config.tolerance <= 0.0
+            || !config.robust_threshold.is_finite()
+            || config.robust_threshold < 0.0
         {
             return Err(SpatialError::InvalidConfiguration);
         }
@@ -1919,6 +1950,7 @@ impl<const N: usize, const E: usize> PoseGraph<N, E> {
             final_cost: initial_cost,
             max_correction_m: 0.0,
             max_correction_rad: 0.0,
+            robust_downweighted_edges: 0,
         };
         for iteration in 1..=config.max_iterations {
             // Accumulate the poses incident edges imply for each node,
@@ -1936,6 +1968,16 @@ impl<const N: usize, const E: usize> PoseGraph<N, E> {
                 else {
                     continue;
                 };
+                // Huber IRLS weight from the sweep-start residual: an
+                // outlier edge (false closure) keeps only a bounded pull.
+                let residual = self.edge_residual(&edge).unwrap_or(0.0);
+                let effective_weight = if config.robust_threshold > 0.0
+                    && residual > config.robust_threshold
+                {
+                    edge.weight * config.robust_threshold / residual
+                } else {
+                    edge.weight
+                };
                 let implied = [
                     (edge.to, to_pose, pose_compose(from_pose, edge.relative)),
                     (
@@ -1950,7 +1992,7 @@ impl<const N: usize, const E: usize> PoseGraph<N, E> {
                     }
                     target_position[node] = vec_add(
                         target_position[node],
-                        vec_scale(target.position_m, edge.weight),
+                        vec_scale(target.position_m, effective_weight),
                     );
                     let sign = if current.orientation.x * target.orientation.x
                         + current.orientation.y * target.orientation.y
@@ -1971,9 +2013,9 @@ impl<const N: usize, const E: usize> PoseGraph<N, E> {
                     for (slot, component) in
                         target_orientation[node].iter_mut().zip(components)
                     {
-                        *slot += sign * edge.weight * component;
+                        *slot += sign * effective_weight * component;
                     }
-                    weight_sum[node] += edge.weight;
+                    weight_sum[node] += effective_weight;
                 }
             }
             let mut max_correction_m = 0.0_f32;
@@ -2021,6 +2063,16 @@ impl<const N: usize, const E: usize> PoseGraph<N, E> {
             }
         }
         result.final_cost = self.cost();
+        if config.robust_threshold > 0.0 {
+            result.robust_downweighted_edges = self.edges[..self.edge_len]
+                .iter()
+                .flatten()
+                .filter(|edge| {
+                    self.edge_residual(edge)
+                        .is_some_and(|residual| residual > config.robust_threshold)
+                })
+                .count();
+        }
         if !result.final_cost.is_finite() {
             return Err(SpatialError::InvalidMap);
         }
@@ -3420,5 +3472,109 @@ mod tests {
         assert!(result.final_cost < result.initial_cost);
         let x = graph.pose(1).unwrap().position_m.x;
         assert!((x - 1.5).abs() < 0.01, "x {x}");
+    }
+
+    #[test]
+    fn pose_graph_robust_kernel_bounds_false_closure() {
+        // True line (0,0)->(1,0)->(2,0) with trusted odometry, plus a
+        // false closure claiming node 2 sits 12 m from the anchor. Plain
+        // least squares (kernel disabled) is dragged most of the way to
+        // the false measurement; the Huber kernel bounds its pull.
+        let build = || {
+            let mut graph = PoseGraph::<3, 3>::new();
+            graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+            graph.add_node(pose_at(1.0, 0.0, 0.0)).unwrap();
+            graph.add_node(pose_at(2.0, 0.0, 0.0)).unwrap();
+            graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+            graph.add_edge(1, 2, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+            graph.add_edge(0, 2, pose_at(12.0, 0.0, 0.0), 1.0).unwrap();
+            graph
+        };
+
+        let mut plain = build();
+        let plain_result = plain
+            .optimize(PoseGraphConfig {
+                robust_threshold: 0.0,
+                ..PoseGraphConfig::default()
+            })
+            .unwrap();
+        assert!(plain_result.converged, "result {plain_result:?}");
+        assert_eq!(plain_result.robust_downweighted_edges, 0);
+        let plain_x = plain.pose(2).unwrap().position_m.x;
+        assert!(plain_x > 6.0, "least squares dragged to x {plain_x}");
+
+        let mut robust = build();
+        let robust_result = robust
+            .optimize(PoseGraphConfig {
+                robust_threshold: 0.5,
+                ..PoseGraphConfig::default()
+            })
+            .unwrap();
+        assert!(robust_result.converged, "result {robust_result:?}");
+        // The false edge is reported as down-weighted, not silently used.
+        assert_eq!(robust_result.robust_downweighted_edges, 1);
+        let robust_x = robust.pose(2).unwrap().position_m.x;
+        assert!(
+            robust_x > 2.0 && robust_x < 3.0,
+            "robust graph distorted to x {robust_x}"
+        );
+        let mid_x = robust.pose(1).unwrap().position_m.x;
+        assert!(mid_x > 1.0 && mid_x < 1.6, "mid node at x {mid_x}");
+        assert_eq!(robust.pose(0), Some(pose_at(0.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn pose_graph_robust_kernel_still_closes_genuine_loop() {
+        // A genuine closure whose initial residual is far above the
+        // threshold must not be rejected outright: as the graph absorbs
+        // it the residual falls below the threshold and full weight
+        // returns, so the loop still closes to the true square.
+        let mut graph = PoseGraph::<4, 4>::new();
+        graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(1.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(1.0, 1.0, 0.0)).unwrap();
+        graph.add_node(pose_at(5.0, 1.0, 0.0)).unwrap();
+        graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+        graph.add_edge(1, 2, pose_at(0.0, 1.0, 0.0), 1.0).unwrap();
+        graph.add_edge(2, 3, pose_at(-1.0, 0.0, 0.0), 1.0).unwrap();
+        graph.add_edge(0, 3, pose_at(0.0, 1.0, 0.0), 1.0).unwrap();
+
+        let result = graph
+            .optimize(PoseGraphConfig {
+                robust_threshold: 0.5,
+                ..PoseGraphConfig::default()
+            })
+            .unwrap();
+        assert!(result.converged, "result {result:?}");
+        assert_eq!(result.robust_downweighted_edges, 0);
+        assert!(result.final_cost < 1.0e-6, "cost {}", result.final_cost);
+        let pose = graph.pose(3).unwrap();
+        assert!(
+            pose.position_m.x.abs() < 0.01 && (pose.position_m.y - 1.0).abs() < 0.01,
+            "node 3 at {:?}",
+            pose.position_m
+        );
+    }
+
+    #[test]
+    fn pose_graph_rejects_invalid_robust_threshold() {
+        let mut graph = PoseGraph::<2, 1>::new();
+        graph.add_node(pose_at(0.0, 0.0, 0.0)).unwrap();
+        graph.add_node(pose_at(1.0, 0.0, 0.0)).unwrap();
+        graph.add_edge(0, 1, pose_at(1.0, 0.0, 0.0), 1.0).unwrap();
+        for bad in [-1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                graph.optimize(PoseGraphConfig {
+                    robust_threshold: bad,
+                    ..PoseGraphConfig::default()
+                }),
+                Err(SpatialError::InvalidConfiguration),
+                "threshold {bad}"
+            );
+        }
+        // Rejected configs leave the graph untouched and still usable.
+        let result = graph.optimize(PoseGraphConfig::default()).unwrap();
+        assert!(result.converged, "result {result:?}");
+        assert_eq!(result.robust_downweighted_edges, 0);
     }
 }

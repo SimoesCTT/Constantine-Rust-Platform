@@ -33,7 +33,7 @@ optimization over keyframe poses are implemented (see below), but there
 is no map merging or tightly-coupled
 LiDAR-inertial odometry. Sensor adapters are contracts, not drivers.
 
-Verified 2026-12-27: `cargo test --workspace` — **204 tests passed, 0
+Verified 2027-01-01: `cargo test --workspace` — **207 tests passed, 0
 failed**; `cargo build --workspace --release` clean; source-manifest, static,
 package, test-inventory, and legacy-inventory checks pass.
 
@@ -180,14 +180,21 @@ the confidence-weighted average of the poses its incident edges imply, so
 contradictory measurements settle at a compromise with reported residual
 cost instead of the last edge winning. Node 0 is the anchor and never
 moves; a node with no edge path to the anchor fails closed rather than
-keeping its drifted pose. There is no robust kernel, so a false loop
-closure will still distort the graph — closures must be gated before they
-are added, as `detect_loop_closure` does. This distributes drift across
-keyframes; it is not map merging or global SLAM. Verified 2026-12-22 in
-the full workspace run (199 tests passed), including square-loop drift
-distribution with a fixed anchor, orientation-drift correction,
-loop-closure edge inversion, unanchored/invalid-input rejection, and
-compromise settling on inconsistent edges.
+keeping its drifted pose. A Huber robust kernel
+(`PoseGraphConfig::robust_threshold`, default 1.0 on the combined
+translation/rotation residual norm, `0.0` disables it) down-weights any
+edge whose residual exceeds the threshold, so a false loop closure pulls
+with bounded force instead of dragging the graph to a least-squares
+compromise; down-weighted edges are counted in the result for inspection.
+It bounds distortion, it does not eliminate it — closures should still be
+gated before they are added, as `detect_loop_closure` does. This
+distributes drift across keyframes; it is not map merging or global SLAM.
+Verified 2027-01-01 in the full workspace run (207 tests passed),
+including square-loop drift distribution with a fixed anchor,
+orientation-drift correction, loop-closure edge inversion,
+unanchored/invalid-input rejection, compromise settling on inconsistent
+edges, a false closure bounded where plain least squares is dragged most
+of the way to it, and a genuine far-drifted loop still closing fully.
 
 ## Place-recognition loop closure (0.9.4 development)
 

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.4-development — pose-graph robust kernel
+
+- Added a Huber robust kernel to `constantine-spatial::PoseGraph`:
+  `PoseGraphConfig::robust_threshold` (default 1.0, `0.0` disables)
+  down-weights any edge whose combined translation/rotation residual
+  norm exceeds the threshold by `threshold / residual` each sweep
+  (iteratively reweighted least squares), so a false loop closure pulls
+  with bounded force instead of dragging the graph to a least-squares
+  compromise. Consistent edges regain full weight as their residual
+  falls, so a genuine far-drifted closure still closes fully.
+  `PoseGraphResult::robust_downweighted_edges` counts edges still above
+  the threshold at the end, for inspection; reported cost stays the raw
+  weighted squared residual. Distortion is bounded, not eliminated —
+  closures should still be gated before adding. No map merging or
+  global SLAM.
+- Three new tests (false closure bounded vs plain least squares dragged
+  to it, genuine loop still closing, invalid-threshold rejection).
+  Verified 2027-01-01: `cargo test --workspace` 207 passed, 0 failed;
+  `cargo build --workspace --release` clean. HIL/field qualification
+  remain outstanding.
+
 ## 0.9.4-development — place-recognition loop closure
 
 - Added `constantine-spatial::PlaceDescriptor`: normalized 12-sector
